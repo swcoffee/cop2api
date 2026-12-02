@@ -39,7 +39,9 @@ import {
 } from '../shared/client-integrations'
 
 const clientSchema = z.enum(['claude', 'opencode', 'codex', 'harness'])
-const agentSchema = clientSchema.optional()
+const agentSchema = z
+  .enum(['claude', 'opencode', 'codex', 'harness', 'agy'])
+  .optional()
 const modelSchema = z
   .string()
   .max(500)
@@ -158,6 +160,7 @@ const CODEX_DEFAULTS: Array<[string[], CodexDefault]> = [
   [['features', 'prevent_idle_sleep'], CODEX_CLIENT_DEFAULTS.preventIdleSleep],
   [['features', 'defer_mailbox_preemption'], true],
   [['features', 'instant_interrupt'], false],
+  [['features', 'unified_image_budget'], false],
   [
     ['desktop', 'enabled-reasoning-efforts'],
     ['low', 'medium', 'high', 'xhigh', 'ultra', 'max'],
@@ -180,7 +183,10 @@ export interface ClientIntegrationOptions {
   dataDir: string
   resourceDir: string
   getGateway: () => Promise<
-    Pick<ClientIntegrationsState, 'baseUrl' | 'apiKeys' | 'restrictedKeys'>
+    Pick<
+      ClientIntegrationsState,
+      'baseUrl' | 'apiKeys' | 'apiKeyNames' | 'restrictedKeys'
+    >
   >
   getAdminHeaders?: () => Promise<Record<string, string> | undefined>
   homeDir?: string
@@ -658,7 +664,9 @@ export function createClientIntegrations(options: ClientIntegrationOptions) {
         }
       }
       const selectedClients: ClientId[] =
-        agent ? [agent] : ['claude', 'opencode', 'codex']
+        agent === 'agy' ? []
+        : agent ? [agent]
+        : ['claude', 'opencode', 'codex']
       return {
         ...gateway,
         clients: await Promise.all(selectedClients.map(status)),

@@ -13,6 +13,7 @@ import type {
   AnthropicMessagesPayload,
   AnthropicResponse,
 } from "~/lib/types/anthropic"
+import type { ChatCompletionsPayload } from "~/lib/types/chat-completions"
 import type {
   ResponsesPayload,
   ResponsesResult,
@@ -685,6 +686,147 @@ describe("Codex task title model routing on Responses", () => {
       ...titleInput,
     ])
   })
+})
+
+describe("Codex Responses via Copilot Chat Completions request size", () => {
+  test.each([
+    {
+      imageMiB: 3,
+      stream: false,
+      compaction: false,
+      forwarded: true,
+      nonCodex: false,
+    },
+    {
+      imageMiB: 4,
+      stream: false,
+      compaction: false,
+      forwarded: false,
+      nonCodex: false,
+    },
+    {
+      imageMiB: 4,
+      stream: true,
+      compaction: false,
+      forwarded: false,
+      nonCodex: false,
+    },
+    {
+      imageMiB: 4,
+      stream: false,
+      compaction: true,
+      forwarded: true,
+      nonCodex: false,
+    },
+    {
+      imageMiB: 5,
+      stream: false,
+      compaction: true,
+      forwarded: false,
+      nonCodex: false,
+    },
+    {
+      imageMiB: 4,
+      stream: false,
+      compaction: false,
+      forwarded: true,
+      nonCodex: true,
+    },
+  ])(
+    "handles $imageMiB MiB image (stream: $stream, compact: $compaction, non-Codex: $nonCodex)",
+    async ({ imageMiB, stream, compaction, forwarded, nonCodex }) => {
+      state.models = {
+        object: "list",
+        data: [
+          {
+            capabilities: { limits: {}, supports: {} },
+            id: "gemini-test",
+            supported_endpoints: ["/chat/completions"],
+          },
+        ],
+      } as typeof state.models
+      const upstream = spyOn(globalThis, "fetch").mockResolvedValue(
+        Response.json({
+          id: "chatcmpl-test",
+          model: "gemini-test",
+          choices: [
+            {
+              message: { content: "Summary", role: "assistant" },
+              finish_reason: "stop",
+            },
+          ],
+          usage: { prompt_tokens: 10, completion_tokens: 1 },
+        }),
+      )
+      try {
+        const imageUrl = `data:image/png;base64,${"A".repeat(imageMiB * 1024 * 1024)}`
+        const response = await createApp().request("/v1/responses", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "user-agent": nonCodex ? "test-client" : "Codex/0.173.0",
+          },
+          body: JSON.stringify({
+            model: "gemini-test",
+            stream,
+            input: [
+              {
+                role: "user",
+                content: [{ type: "input_image", image_url: imageUrl }],
+              },
+              ...(compaction ? [{ type: "compaction_trigger" }] : []),
+            ],
+          }),
+        })
+        if (forwarded) {
+          expect(response.status).toBe(200)
+          expect(upstream).toHaveBeenCalledTimes(1)
+          const [url, init] = upstream.mock.calls[0]
+          expect(
+            typeof url === "string" && url.endsWith("/chat/completions"),
+          ).toBe(true)
+          expect(typeof init?.body).toBe("string")
+          const forwardedPayload = JSON.parse(
+            init?.body as string,
+          ) as ChatCompletionsPayload
+          const imageUrls = forwardedPayload.messages.flatMap((message) =>
+            Array.isArray(message.content) ?
+              message.content.flatMap((part) =>
+                part.type === "image_url" ? [part.image_url.url] : [],
+              )
+            : [],
+          )
+          expect(imageUrls).toEqual([imageUrl])
+        } else if (stream) {
+          expect(response.status).toBe(200)
+          const events = (await response.text())
+            .split("\n")
+            .filter((line) => line.startsWith("data: "))
+            .map((line) => JSON.parse(line.slice(6)) as ResponseStreamEvent)
+          expect(events.map((event) => event.type)).toEqual([
+            "error",
+            "response.failed",
+          ])
+          expect(events[1]).toMatchObject({
+            response: { error: { code: "context_length_exceeded" } },
+          })
+          expect(upstream).not.toHaveBeenCalled()
+        } else {
+          expect(response.status).toBe(400)
+          const body = (await response.json()) as {
+            error: { message: string }
+          }
+          expect(body).toMatchObject({
+            error: { code: "context_length_exceeded", param: "input" },
+          })
+          expect(body.error.message).toContain(compaction ? "5 MiB" : "4 MiB")
+          expect(upstream).not.toHaveBeenCalled()
+        }
+      } finally {
+        upstream.mockRestore()
+      }
+    },
+  )
 })
 
 describe("responses injected page context", () => {
@@ -1467,6 +1609,9 @@ describe("responses handler token usage", () => {
     expect(codexDeepSeekResponse.status).toBe(200)
     expect(otherResponse.status).toBe(200)
     expect(handleMessages).toHaveBeenCalledTimes(3)
+    expect(MESSAGES_TOOL_CALL_TIPS).toContain(
+      "Do not call `notify()` in `functions.exec` scripts.",
+    )
     expect(handleMessages.mock.calls[0]?.[1].system).toEqual([
       {
         type: "text",
@@ -2537,6 +2682,88 @@ describe("responses handler token usage", () => {
       },
     ])
   })
+
+  const imageInput = (count: number, compaction = false) => {
+    const image = {
+      image_url: `data:image/png;base64,${"A".repeat(8)}`,
+      type: "input_image",
+    }
+    return [
+      { content: [image, image], role: "user" },
+      {
+        call_id: "call_1",
+        output: Array.from({ length: count - 2 }, () => image),
+        type: "custom_tool_call_output",
+      },
+      ...(compaction ? [{ type: "compaction_trigger" }] : []),
+    ]
+  }
+
+  test("fails a streamed request with 45 input images as context_length_exceeded", async () => {
+    const response = await createApp().request("/v1/responses", {
+      body: JSON.stringify({
+        input: imageInput(45),
+        model: "gpt-test",
+        stream: true,
+      }),
+      headers: { "content-type": "application/json" },
+      method: "POST",
+    })
+
+    expect(response.status).toBe(200)
+    const events = (await response.text())
+      .split("\n")
+      .filter((line) => line.startsWith("data: "))
+      .map((line) => JSON.parse(line.slice(6)) as ResponseStreamEvent)
+    expect(events.map((event) => event.type)).toEqual([
+      "error",
+      "response.failed",
+    ])
+    const failed = events[1]
+    expect(failed.type === "response.failed" && failed.response.error).toEqual({
+      code: "context_length_exceeded",
+      message: expect.stringContaining("has 45 images") as unknown as string,
+    })
+    expect(createResponses).not.toHaveBeenCalled()
+  })
+
+  test("rejects a non-streaming request with 45 input images with HTTP 400", async () => {
+    const response = await createApp().request("/v1/responses", {
+      body: JSON.stringify({ input: imageInput(45), model: "gpt-test" }),
+      headers: { "content-type": "application/json" },
+      method: "POST",
+    })
+
+    expect(response.status).toBe(400)
+    expect(await response.json()).toMatchObject({
+      error: { code: "context_length_exceeded", type: "invalid_request_error" },
+    })
+    expect(createResponses).not.toHaveBeenCalled()
+  })
+
+  test.each([
+    { compaction: false, images: 44 },
+    { compaction: true, images: 49 },
+  ])(
+    "forwards $images input images (compaction trigger: $compaction)",
+    async ({ compaction, images }) => {
+      createResponses.mockImplementation((payload) =>
+        Promise.resolve(createResponsesResult(payload.model)),
+      )
+
+      const response = await createApp().request("/v1/responses", {
+        body: JSON.stringify({
+          input: imageInput(images, compaction),
+          model: "gpt-test",
+        }),
+        headers: { "content-type": "application/json" },
+        method: "POST",
+      })
+
+      expect(response.status).toBe(200)
+      expect(createResponses).toHaveBeenCalledTimes(1)
+    },
+  )
 
   test("enables vision header option when input images appear only in tool call outputs", async () => {
     createResponses.mockImplementation((payload) =>
