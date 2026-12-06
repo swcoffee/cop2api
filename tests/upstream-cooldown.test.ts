@@ -298,6 +298,62 @@ describe("UpstreamCooldownTracker", () => {
     )
   })
 
+  test("preserves failure strikes across cooldown expiry checks until success or retention window elapses", () => {
+    let now = 1_000_000
+    const tracker = new UpstreamCooldownTracker({ now: () => now })
+    const candidates = [
+      { id: "k1", value: "v1" },
+      { id: "k2", value: "v2" },
+    ]
+
+    // First failure -> 60s cooldown
+    expect(tracker.recordFailure("p", "k1", { kind: "rate_limit" })).toBe(
+      60_000,
+    )
+
+    // Cooldown expires; both getCooldownRemainingMs and orderCandidates treat k1
+    // as healthy, but must keep strikes within the 30-minute retention window.
+    now += 61_000
+    expect(tracker.getCooldownRemainingMs("p", "k1")).toBe(0)
+    expect(tracker.orderCandidates("p", candidates).map((c) => c.id)).toEqual([
+      "k1",
+      "k2",
+    ])
+
+    // Failing again escalates to 120s (strike 2) instead of resetting to 60s
+    expect(tracker.recordFailure("p", "k1", { kind: "rate_limit" })).toBe(
+      120_000,
+    )
+
+    // Same across another expiry check -> escalates to 240s (strike 3)
+    now += 121_000
+    expect(tracker.orderCandidates("p", candidates).map((c) => c.id)).toEqual([
+      "k1",
+      "k2",
+    ])
+    expect(tracker.recordFailure("p", "k1", { kind: "rate_limit" })).toBe(
+      240_000,
+    )
+
+    // Once the 30-minute retention window elapses after cooldown expiry,
+    // lookup/ordering evicts the stale entry and the next failure resets to 60s.
+    now += 240_000 + 30 * 60_000
+    expect(tracker.getCooldownRemainingMs("p", "k1")).toBe(0)
+    expect(tracker.recordFailure("p", "k1", { kind: "rate_limit" })).toBe(
+      60_000,
+    )
+
+    // Also verify orderCandidates evicts entries past the retention window
+    now += 60_000 + 30 * 60_000
+    expect(tracker.orderCandidates("p", candidates).map((c) => c.id)).toEqual([
+      "k1",
+      "k2",
+    ])
+    expect(tracker.recordFailure("p", "k1", { kind: "rate_limit" })).toBe(
+      60_000,
+    )
+  })
+
   test("pins session affinity to last successful candidate and evicts on failure or TTL", () => {
     let now = 1_000_000
     const tracker = new UpstreamCooldownTracker({ now: () => now })
@@ -328,5 +384,38 @@ describe("UpstreamCooldownTracker", () => {
     expect(
       tracker.orderCandidates("p", candidates, "sess-1").map((c) => c.id),
     ).toEqual(["k1", "k2"])
+  })
+
+  test("clearScope removes cooldowns and session pins only for the targeted scope", () => {
+    const tracker = new UpstreamCooldownTracker({ now: () => 2_000_000 })
+    const candidates = [
+      { id: "k1", value: "v1" },
+      { id: "k2", value: "v2" },
+    ]
+
+    tracker.recordFailure("route:m1", "k1", { kind: "rate_limit" })
+    tracker.recordSuccess("route:m1", "k2", "sess-1")
+    tracker.recordFailure("route:m2", "k1", { kind: "rate_limit" })
+    tracker.recordSuccess("route:m2", "k2", "sess-1")
+    tracker.recordFailure("provider:p1", "k1", { kind: "rate_limit" })
+
+    tracker.clearScope("route:m1")
+
+    expect(tracker.getCooldownRemainingMs("route:m1", "k1")).toBe(0)
+    expect(
+      tracker
+        .orderCandidates("route:m1", candidates, "sess-1")
+        .map((c) => c.id),
+    ).toEqual(["k1", "k2"])
+
+    expect(tracker.getCooldownRemainingMs("route:m2", "k1")).toBeGreaterThan(0)
+    expect(
+      tracker
+        .orderCandidates("route:m2", candidates, "sess-1")
+        .map((c) => c.id),
+    ).toEqual(["k2", "k1"])
+    expect(tracker.getCooldownRemainingMs("provider:p1", "k1")).toBeGreaterThan(
+      0,
+    )
   })
 })

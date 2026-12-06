@@ -36,6 +36,8 @@ import type {
   OAuthAccountSummary,
 } from '../../../src/lib/types/oauth'
 export type { XaiAuthInfo }
+import type { TokenUsageUpstreamCredential } from '../../../src/lib/types/token-usage'
+export type { TokenUsageUpstreamCredential }
 import type {
   ProviderManagementConfig,
   ProviderManagementUpdate,
@@ -55,6 +57,11 @@ export interface DeviceCodeInfo {
   interval: number
   expires_in: number
 }
+
+export type CopilotDeviceCodeInfo = Pick<
+  DeviceCodeInfo,
+  'user_code' | 'verification_uri'
+>
 
 export type DesktopAuthMode = 'copilot' | 'provider' | 'none'
 
@@ -78,6 +85,10 @@ export interface CodexLoginInput {
 }
 
 export interface XaiLoginInput {
+  alias?: string
+}
+
+export interface CopilotLoginInput {
   alias?: string
 }
 
@@ -217,6 +228,7 @@ export interface TokenUsageSummary {
   }
   totals: TokenUsageTotals
   byModel: TokenUsageModelSummary[]
+  upstreamCredentials?: TokenUsageUpstreamCredential[]
 }
 
 export interface TokenUsageDailyBucket {
@@ -253,6 +265,7 @@ export interface TokenUsageEventRecord {
   user_agent: string
   session_id: string
   user_id: string
+  upstream_credential?: string | null
   source: 'copilot' | 'provider'
   endpoint: string
   provider_name: string | null
@@ -364,6 +377,15 @@ declare global {
       checkSavedToken: () => Promise<AuthResult>
       configureProvider: (input: ProviderAuthInput) => Promise<AuthResult>
       getModelsDevProviders: () => Promise<Array<ModelsDevProviderOption>>
+      getCopilotAccounts: () => Promise<Array<OAuthAccountSummary>>
+      switchCopilotAccount: (accountId: string) => Promise<AuthResult>
+      removeCopilotAccount: (accountId: string) => Promise<AuthResult>
+      startCopilotLogin: (input?: CopilotLoginInput) => Promise<AuthResult>
+      cancelCopilotLogin: () => Promise<boolean>
+      onCopilotAuth: (
+        callback: (info: CopilotDeviceCodeInfo) => void,
+      ) => () => void
+      onCopilotLoginSaving: (callback: () => void) => () => void
       getCodexAccounts: () => Promise<Array<CodexAccountSummary>>
       switchCodexAccount: (accountId: string) => Promise<AuthResult>
       removeCodexAccount: (accountId: string) => Promise<AuthResult>
@@ -450,22 +472,26 @@ declare global {
       fetchTokenUsage: (
         period: TokenUsagePeriod,
         apiKeyId?: string,
+        upstreamCredential?: TokenUsageUpstreamCredential,
       ) => Promise<unknown>
       fetchTokenUsageDaily: (
         period: TokenUsagePeriod,
         apiKeyId?: string,
+        upstreamCredential?: TokenUsageUpstreamCredential,
       ) => Promise<unknown>
       fetchTokenUsageEvents: (
         period: TokenUsagePeriod,
         page: number,
         pageSize: number,
         apiKeyId?: string,
+        upstreamCredential?: TokenUsageUpstreamCredential,
       ) => Promise<unknown>
       fetchTokenUsageSessions: (
         period: TokenUsagePeriod,
         page: number,
         pageSize: number,
         apiKeyId?: string,
+        upstreamCredential?: TokenUsageUpstreamCredential,
       ) => Promise<unknown>
       getServerAuthInfo: () => Promise<ServerAuthInfo>
       getManagedApiKeys: () => Promise<GatewayApiKeyConfig[]>

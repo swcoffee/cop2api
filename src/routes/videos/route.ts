@@ -79,8 +79,29 @@ async function handleVideos(
       operation === "generations" ?
         await parseGenerationRequest(c.req.raw)
       : { operation: "result", requestId: c.req.param("request_id") ?? "" }
+    const key = requestContext.getStore()?.apiKey
+    const job =
+      videoRequest.operation === "result" ?
+        await getVideoUsageJob("xai", videoRequest.requestId)
+      : undefined
+    if (key && videoRequest.operation === "result") {
+      if (job?.api_key_id ? job.api_key_id !== key.id : key.quota)
+        return c.json(
+          {
+            error: {
+              message: "Video job does not belong to this API key",
+              type: "permission_error",
+            },
+          },
+          403,
+        )
+    }
     const providerConfig =
-      await videoRouteDependencies.resolveProviderConfig("xai")
+      job?.oauth_account_id ?
+        await videoRouteDependencies.resolveProviderConfig("xai", undefined, {
+          oauthAccountId: job.oauth_account_id,
+        })
+      : await videoRouteDependencies.resolveProviderConfig("xai")
     if (!providerConfig) {
       return c.json(
         {
@@ -91,24 +112,6 @@ async function handleVideos(
         },
         404,
       )
-    }
-
-    const key = requestContext.getStore()?.apiKey
-    const job =
-      videoRequest.operation === "result" ?
-        await getVideoUsageJob(providerConfig.name, videoRequest.requestId)
-      : undefined
-    if (key && videoRequest.operation === "result") {
-      if (job ? job.api_key_id !== key.id : key.quota)
-        return c.json(
-          {
-            error: {
-              message: "Video job does not belong to this API key",
-              type: "permission_error",
-            },
-          },
-          403,
-        )
     }
     setPluginRequestActualModel(
       SUPPORTED_VIDEO_MODEL,

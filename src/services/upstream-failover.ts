@@ -1,21 +1,40 @@
 import consola from "consola"
 
-import type { ResolvedProviderConfig } from "~/lib/config"
+import { getCodexSessionAccount } from "~/lib/auth/codex-session-auth"
+import { getXaiSessionAccount } from "~/lib/auth/oauth-session-account"
+import { findEndpointModel } from "~/lib/catalog/models"
+import { parseProviderModelAlias } from "~/lib/catalog/provider-model"
+import {
+  getConfig,
+  getProviderConfig,
+  isReservedProviderName,
+  resolveProviderConfigForModel,
+  type ResolvedProviderConfig,
+} from "~/lib/config"
 import { HTTPError } from "~/lib/http/http-error"
+import {
+  getApiKeyModelAccessError,
+  requestContext,
+} from "~/lib/http/request-context"
 import {
   decodedResponsesEvent,
   readResponsesStreamEvent,
   type ResponsesStreamChunk,
 } from "~/lib/http/responses-stream-event"
+import { GITHUB_COPILOT_PROVIDER } from "~/lib/providers/github-copilot-provider"
+import { getCopilotSessionAccount } from "~/lib/providers/copilot-runtime"
 import {
   classifyUpstreamError,
   classifyUpstreamResponse,
   getCredentialSlotId,
+  hashSessionCandidate,
   resolveActiveSessionId,
   upstreamCooldownTracker,
   type FailoverCandidate,
   type UpstreamCooldownTracker,
 } from "~/lib/providers/upstream-cooldown"
+import { state } from "~/lib/state"
+import type { UpstreamRoutingStrategy } from "~/lib/types/config"
 import type {
   ResponseErrorEvent,
   ResponseStreamEvent,
@@ -242,14 +261,20 @@ export interface FailoverOptions {
   tracker?: UpstreamCooldownTracker
 }
 
+function encodeUpstreamHeaderValue(value: string): string {
+  return /^[\x20-\x7E]*$/u.test(value) ? value : (
+      encodeURIComponent(value.toWellFormed())
+    )
+}
+
 export function withUpstreamResponseHeaders(
   response: Response,
   provider: string,
   model: string,
 ): Response {
   const headers = new Headers(response.headers)
-  headers.set(UPSTREAM_PROVIDER_HEADER, provider)
-  headers.set(UPSTREAM_MODEL_HEADER, model)
+  headers.set(UPSTREAM_PROVIDER_HEADER, encodeUpstreamHeaderValue(provider))
+  headers.set(UPSTREAM_MODEL_HEADER, encodeUpstreamHeaderValue(model))
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,
@@ -260,6 +285,13 @@ export function withUpstreamResponseHeaders(
 function getProviderApiKeyCandidates(
   providerConfig: ResolvedProviderConfig,
 ): Array<FailoverCandidate<string>> {
+  if (
+    providerConfig.authType === "azure-entra"
+    || providerConfig.authType === "oauth2"
+  ) {
+    return []
+  }
+
   const keys =
     providerConfig.apiKeys && providerConfig.apiKeys.length > 0 ?
       providerConfig.apiKeys
@@ -271,6 +303,41 @@ function getProviderApiKeyCandidates(
   }))
 }
 
+function orderUpstreamCandidates(
+  scope: string,
+  candidates: Array<FailoverCandidate<string>>,
+  strategy: UpstreamRoutingStrategy | undefined,
+  options: Pick<FailoverOptions, "sessionId" | "tracker">,
+) {
+  const tracker = options.tracker ?? upstreamCooldownTracker
+  const balanceBySession = strategy === "session-balanced"
+  // Balanced routing prefers the request's gateway session ID (root session or
+  // session affinity, where x-client-request-id is Codex CLI's thread ID) over
+  // caller-supplied fallbacks like prompt_cache_key, so sibling subagents hash
+  // together even when prompt_cache_key is shared.
+  const sessionId =
+    balanceBySession ?
+      (resolveActiveSessionId() ?? options.sessionId)
+    : (options.sessionId ?? resolveActiveSessionId())
+  // Rendezvous hashing ranks each candidate consistently for a session.
+  const ranked =
+    balanceBySession && sessionId ?
+      candidates
+        .map((candidate) => ({
+          candidate,
+          score: hashSessionCandidate(sessionId, candidate.id),
+        }))
+        .sort((left, right) => right.score.compare(left.score))
+        .map(({ candidate }) => candidate)
+    : candidates
+
+  return {
+    tracker,
+    sessionId,
+    ordered: tracker.orderCandidates(scope, ranked, sessionId),
+  }
+}
+
 export function selectPreferredProviderConfig(
   providerConfig: ResolvedProviderConfig,
   options: Pick<FailoverOptions, "sessionId" | "tracker"> = {},
@@ -280,12 +347,13 @@ export function selectPreferredProviderConfig(
     return providerConfig
   }
 
-  const tracker = options.tracker ?? upstreamCooldownTracker
-  const sessionId = options.sessionId ?? resolveActiveSessionId()
-  const [selected] = tracker.orderCandidates(
+  const {
+    ordered: [selected],
+  } = orderUpstreamCandidates(
     `provider:${providerConfig.name}`,
     candidates,
-    sessionId,
+    providerConfig.apiKeyStrategy,
+    options,
   )
   return selected.value === providerConfig.apiKey ?
       providerConfig
@@ -302,10 +370,13 @@ export async function executeWithProviderKeyFailover(
     return await execute(providerConfig)
   }
 
-  const tracker = options.tracker ?? upstreamCooldownTracker
-  const sessionId = options.sessionId ?? resolveActiveSessionId()
   const scope = `provider:${providerConfig.name}`
-  const ordered = tracker.orderCandidates(scope, candidates, sessionId)
+  const { tracker, sessionId, ordered } = orderUpstreamCandidates(
+    scope,
+    candidates,
+    providerConfig.apiKeyStrategy,
+    options,
+  )
   const maxAttempts = Math.min(
     ordered.length,
     Math.max(1, options.maxAttempts ?? DEFAULT_MAX_FAILOVER_ATTEMPTS),
@@ -363,9 +434,59 @@ export async function executeWithProviderKeyFailover(
   )
 }
 
+function resolveTargetProviderModel(target: string): {
+  model: string
+  provider: string | ResolvedProviderConfig
+} {
+  const alias = parseProviderModelAlias(target)
+  if (alias && !isReservedProviderName(alias.provider)) {
+    const configuredProvider = getProviderConfig(alias.provider)
+    if (configuredProvider) {
+      return {
+        model: alias.model,
+        provider: resolveProviderConfigForModel(
+          configuredProvider,
+          alias.model,
+        ),
+      }
+    }
+  }
+  const endpointModel = findEndpointModel(target)
+  return {
+    model: endpointModel?.id ?? target,
+    provider: GITHUB_COPILOT_PROVIDER,
+  }
+}
+
+function filterModelTargetsForApiKey(targets: Array<string>): Array<string> {
+  const apiKey = requestContext.getStore()?.apiKey
+  if (!apiKey || (apiKey.allowedModels === undefined && !apiKey.quota)) {
+    return targets
+  }
+
+  const eligibleTargets: Array<string> = []
+  let firstAccessError: HTTPError | undefined
+  for (const target of targets) {
+    const { model, provider } = resolveTargetProviderModel(target)
+    const accessError = getApiKeyModelAccessError(apiKey, model, provider)
+    if (!accessError) {
+      eligibleTargets.push(target)
+    } else {
+      firstAccessError ??= accessError
+    }
+  }
+
+  if (eligibleTargets.length === 0 && firstAccessError) {
+    throw firstAccessError
+  }
+
+  return eligibleTargets
+}
+
 export async function executeWithModelTargetFailover(
   options: {
     requestedModel: string
+    mappingSource?: string
     targets: Array<string>
     execute: (targetModel: string) => Promise<Response>
   } & FailoverOptions,
@@ -376,11 +497,58 @@ export async function executeWithModelTargetFailover(
     return { response: await execute(targetModel), targetModel }
   }
 
-  const tracker = options.tracker ?? upstreamCooldownTracker
-  const sessionId = options.sessionId ?? resolveActiveSessionId()
-  const scope = `route:${requestedModel}`
-  const candidates = targets.map((target) => ({ id: target, value: target }))
-  const ordered = tracker.orderCandidates(scope, candidates, sessionId)
+  const eligibleTargets = filterModelTargetsForApiKey(targets)
+  const providers = eligibleTargets.map(
+    (target) => resolveTargetProviderModel(target).provider,
+  )
+  const hasCopilot = providers.includes(GITHUB_COPILOT_PROVIDER)
+  // Resolve identity before ordering. Credential loading stays with the target
+  // attempt so a failed account lookup cannot preempt another provider.
+  const [copilotAccount, codexAccount, xaiAccount] = await Promise.all([
+    hasCopilot ? getCopilotSessionAccount().catch(() => undefined) : undefined,
+    (
+      providers.some(
+        (provider) => typeof provider !== "string" && provider.name === "codex",
+      )
+    ) ?
+      getCodexSessionAccount().catch(() => undefined)
+    : undefined,
+    (
+      providers.some(
+        (provider) =>
+          typeof provider !== "string"
+          && provider.name === "xai"
+          && provider.authType === "oauth2",
+      )
+    ) ?
+      getXaiSessionAccount().catch(() => undefined)
+    : undefined,
+  ])
+  const { githubToken } = state
+  const copilotScope =
+    hasCopilot && githubToken && !copilotAccount ?
+      `\0${getCredentialSlotId(githubToken)}`
+    : ""
+  const oauthScope =
+    copilotAccount || codexAccount || xaiAccount ?
+      `\0${JSON.stringify([copilotAccount, codexAccount, xaiAccount])}`
+    : ""
+  // The route prefix also lets mapping edits clear all of its account scopes.
+  const scope = `route:${requestedModel}${copilotScope}${oauthScope}`
+  const candidates = eligibleTargets.map((target) => ({
+    id: target,
+    value: target,
+  }))
+  const strategy =
+    getConfig().modelMappingStrategies?.[
+      options.mappingSource ?? requestedModel
+    ]
+  const { tracker, sessionId, ordered } = orderUpstreamCandidates(
+    scope,
+    candidates,
+    strategy,
+    options,
+  )
   const maxAttempts = Math.min(
     ordered.length,
     Math.max(1, options.maxAttempts ?? DEFAULT_MAX_FAILOVER_ATTEMPTS),

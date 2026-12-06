@@ -13,6 +13,7 @@ import os from "node:os"
 import path from "node:path"
 
 import { invalidateCodexRuntime } from "~/lib/auth/token"
+import { createFallbackModel } from "~/lib/catalog/provider-model"
 import {
   getModelMappings,
   getProviderConfig,
@@ -26,12 +27,17 @@ import {
 } from "~/lib/config"
 import { validateConfigContent } from "~/lib/config/config-editor"
 import { HTTPError, UpstreamHeadersTimeoutError } from "~/lib/http/http-error"
+import { resolveProviderConfig } from "~/lib/providers/provider-resolver"
 import {
   getCredentialSlotId,
   upstreamCooldownTracker,
   UpstreamCooldownTracker,
 } from "~/lib/providers/upstream-cooldown"
+import { state } from "~/lib/state"
 import { PATHS } from "~/lib/storage/paths"
+import { closeUsageStore, getTokenUsageEventsPage } from "~/lib/token-usage"
+import type { ResponseStreamEvent } from "~/lib/types/responses"
+import { messagesApiFlowDependencies } from "~/routes/messages/api-flows"
 import { createServer } from "~/server"
 import { forwardGoogleGenerateContent } from "~/services/providers/google"
 import {
@@ -46,7 +52,10 @@ import {
   selectPreferredProviderConfig,
   UPSTREAM_MODEL_HEADER,
   UPSTREAM_PROVIDER_HEADER,
+  withUpstreamResponseHeaders,
 } from "~/services/upstream-failover"
+
+import { createResponsesResult } from "./fixtures/responses"
 
 const originalConfigPath = PATHS.CONFIG_PATH
 const originalCodexCredentialPath = PATHS.CODEX_CREDENTIAL_PATH
@@ -101,6 +110,43 @@ afterEach(() => {
   }
 })
 
+describe("upstream response headers", () => {
+  test("percent-encodes non-ASCII provider and model IDs", () => {
+    const provider = "服务商"
+    const model = "namespace/模型"
+    const response = withUpstreamResponseHeaders(
+      new Response(),
+      provider,
+      model,
+    )
+
+    expect(response.headers.get(UPSTREAM_PROVIDER_HEADER)).toBe(
+      encodeURIComponent(provider),
+    )
+    expect(response.headers.get(UPSTREAM_MODEL_HEADER)).toBe(
+      "namespace%2F%E6%A8%A1%E5%9E%8B",
+    )
+  })
+
+  test("preserves ASCII IDs and already encoded values", () => {
+    const response = withUpstreamResponseHeaders(
+      new Response(),
+      "openrouter",
+      "namespace/model",
+    )
+    expect(response.headers.get(UPSTREAM_PROVIDER_HEADER)).toBe("openrouter")
+    expect(response.headers.get(UPSTREAM_MODEL_HEADER)).toBe("namespace/model")
+
+    const encodedModel = "namespace%2F%E6%A8%A1%E5%9E%8B"
+    const forwarded = withUpstreamResponseHeaders(
+      new Response(),
+      "openrouter",
+      encodedModel,
+    )
+    expect(forwarded.headers.get(UPSTREAM_MODEL_HEADER)).toBe(encodedModel)
+  })
+})
+
 describe("provider apiKeys and env: secret resolution", () => {
   test("resolves literal values and env: references safely", () => {
     const env: NodeJS.ProcessEnv = {
@@ -148,7 +194,7 @@ describe("provider apiKeys and env: secret resolution", () => {
     }
   })
 
-  test("validates apiKeys and array modelMappings in config-editor schema", () => {
+  test("validates API key pools, routing strategies, and model mappings", () => {
     const valid = validateConfigContent(
       JSON.stringify({
         providers: {
@@ -156,6 +202,7 @@ describe("provider apiKeys and env: secret resolution", () => {
             type: "anthropic",
             baseUrl: "https://api.deepseek.com/anthropic",
             apiKeys: ["sk-1", "env:DEEPSEEK_BACKUP"],
+            apiKeyStrategy: "session-balanced",
           },
         },
         modelMappings: {
@@ -165,17 +212,44 @@ describe("provider apiKeys and env: secret resolution", () => {
           ],
           single: "deepseek/deepseek-chat",
         },
+        modelMappingStrategies: {
+          "claude-sonnet": "session-balanced",
+          single: "failover",
+        },
       }),
     )
     expect(valid.modelMappings).toEqual({
       "claude-sonnet": ["copilot/claude-sonnet", "deepseek/deepseek-reasoner"],
       single: "deepseek/deepseek-chat",
     })
+    expect(valid.providers).toMatchObject({
+      deepseek: { apiKeyStrategy: "session-balanced" },
+    })
+    expect(valid.modelMappingStrategies).toEqual({
+      "claude-sonnet": "session-balanced",
+      single: "failover",
+    })
 
     expect(() =>
       validateConfigContent(
         JSON.stringify({
           modelMappings: { broken: [] },
+        }),
+      ),
+    ).toThrow()
+
+    expect(() =>
+      validateConfigContent(
+        JSON.stringify({
+          providers: { deepseek: { apiKeyStrategy: "unknown" } },
+        }),
+      ),
+    ).toThrow()
+
+    expect(() =>
+      validateConfigContent(
+        JSON.stringify({
+          modelMappingStrategies: { "claude-sonnet": "unknown" },
         }),
       ),
     ).toThrow()
@@ -217,6 +291,85 @@ describe("modelMappings fallback target helpers", () => {
     expect(() => setModelMappings({ bad: [] })).toThrow()
     expect(() => setModelMappings({ bad: ["valid", "  "] })).toThrow()
   })
+
+  test("setModelMappings clears cooldowns and session pins only for changed mappings", () => {
+    setModelMappings({
+      reordered: ["providerA/m1", "providerB/m2"],
+      unchanged: ["providerC/m3", "providerD/m4"],
+    })
+
+    upstreamCooldownTracker.clear()
+    upstreamCooldownTracker.recordFailure("route:reordered", "providerA/m1", {
+      kind: "rate_limit",
+    })
+    upstreamCooldownTracker.recordSuccess(
+      "route:reordered",
+      "providerB/m2",
+      "sess-sticky",
+    )
+    upstreamCooldownTracker.recordFailure("route:unchanged", "providerC/m3", {
+      kind: "rate_limit",
+    })
+    upstreamCooldownTracker.recordSuccess(
+      "route:unchanged",
+      "providerD/m4",
+      "sess-sticky",
+    )
+    upstreamCooldownTracker.recordFailure("provider:providerA", "key:abc", {
+      kind: "rate_limit",
+    })
+
+    // Reorder `reordered` while keeping `unchanged` identical
+    setModelMappings({
+      reordered: ["providerB/m2", "providerA/m1"],
+      unchanged: ["providerC/m3", "providerD/m4"],
+    })
+
+    expect(
+      upstreamCooldownTracker.getCooldownRemainingMs(
+        "route:reordered",
+        "providerA/m1",
+      ),
+    ).toBe(0)
+    expect(
+      upstreamCooldownTracker
+        .orderCandidates(
+          "route:reordered",
+          [
+            { id: "providerA/m1", value: "providerA/m1" },
+            { id: "providerB/m2", value: "providerB/m2" },
+          ],
+          "sess-sticky",
+        )
+        .map((candidate) => candidate.id),
+    ).toEqual(["providerA/m1", "providerB/m2"])
+
+    // Unchanged mapping and provider key cooldown remain intact
+    expect(
+      upstreamCooldownTracker.getCooldownRemainingMs(
+        "route:unchanged",
+        "providerC/m3",
+      ),
+    ).toBeGreaterThan(0)
+    expect(
+      upstreamCooldownTracker
+        .orderCandidates(
+          "route:unchanged",
+          [
+            { id: "providerC/m3", value: "providerC/m3" },
+            { id: "providerD/m4", value: "providerD/m4" },
+          ],
+          "sess-sticky",
+        )
+        .map((candidate) => candidate.id),
+    ).toEqual(["providerD/m4", "providerC/m3"])
+    expect(
+      upstreamCooldownTracker.getCooldownRemainingMs(
+        "provider:providerA",
+        "key:abc",
+      ),
+    ).toBeGreaterThan(0)
+  })
 })
 
 describe("executeWithProviderKeyFailover and selectPreferredProviderConfig", () => {
@@ -228,6 +381,78 @@ describe("executeWithProviderKeyFailover and selectPreferredProviderConfig", () 
     apiKeys: ["sk-1", "sk-2", "sk-3"],
     authType: "x-api-key",
   }
+
+  test("keeps a balanced session pinned to the key that succeeded after a 429", async () => {
+    const provider: ResolvedProviderConfig = {
+      ...multiKeyProvider,
+      apiKeyStrategy: "session-balanced",
+    }
+    let now = 0
+    const tracker = new UpstreamCooldownTracker({ now: () => now })
+    const options = { sessionId: "retrying-session", tracker }
+    const firstKey = selectPreferredProviderConfig(provider, options).apiKey
+    const tried: Array<string> = []
+    const result = await executeWithProviderKeyFailover(
+      provider,
+      (selected) => {
+        tried.push(selected.apiKey)
+        return Promise.resolve(
+          selected.apiKey === firstKey ?
+            new Response(null, {
+              status: 429,
+              headers: { "Retry-After": "5" },
+            })
+          : new Response(null, { status: 200 }),
+        )
+      },
+      options,
+    )
+
+    expect(result.status).toBe(200)
+    expect(tried).toHaveLength(2)
+    expect(tried[0]).toBe(firstKey)
+    const backupKey = tried[1]
+    expect(backupKey).not.toBe(firstKey)
+    expect(selectPreferredProviderConfig(provider, options).apiKey).toBe(
+      backupKey,
+    )
+
+    now = 6_000
+    expect(selectPreferredProviderConfig(provider, options).apiKey).toBe(
+      backupKey,
+    )
+    now = 301_000
+    expect(selectPreferredProviderConfig(provider, options).apiKey).toBe(
+      firstKey,
+    )
+  })
+
+  test.each(["failover", "session-balanced"] as const)(
+    "uses the resolved OAuth token with the %s API key strategy",
+    async (apiKeyStrategy) => {
+      const provider: ResolvedProviderConfig = {
+        ...multiKeyProvider,
+        name: "xai",
+        apiKey: "oauth-token",
+        authType: "oauth2",
+        apiKeyStrategy,
+      }
+      const options = { sessionId: "oauth-session" }
+      const execute = mock((_provider: ResolvedProviderConfig) =>
+        Promise.resolve(new Response(null, { status: 401 })),
+      )
+
+      expect(selectPreferredProviderConfig(provider, options)).toBe(provider)
+      const response = await executeWithProviderKeyFailover(
+        provider,
+        execute,
+        options,
+      )
+
+      expect(response.status).toBe(401)
+      expect(execute.mock.calls).toEqual([[provider]])
+    },
+  )
 
   test("fails over on 429, cools down failed key, and sticks session to succeeding key", async () => {
     const tracker = new UpstreamCooldownTracker()
@@ -348,6 +573,160 @@ describe("executeWithProviderKeyFailover and selectPreferredProviderConfig", () 
 })
 
 describe("provider forwarding multi-key failover integration", () => {
+  test("stores the masked successful API key after a retry", async () => {
+    writeTempConfig({
+      providers: {
+        metered: {
+          type: "openai-responses",
+          baseUrl: "https://metered.example/v1",
+          apiKeys: ["rate-limited-fixture-key", "successful-fixture-key"],
+        },
+      },
+    })
+    const seen: Array<string | null> = []
+    globalThis.fetch = Object.assign(
+      (_url: unknown, init?: RequestInit) => {
+        const auth = new Headers(init?.headers).get("authorization")
+        seen.push(auth)
+        return Promise.resolve(
+          auth === "Bearer rate-limited-fixture-key" ?
+            new Response(null, { status: 429 })
+          : Response.json({
+              ...createResponsesResult("gpt-test"),
+              usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
+            }),
+        )
+      },
+      { preconnect: () => {} },
+    )
+    try {
+      const response = await createServer().request("/v1/responses", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "metered/gpt-test", input: "hello" }),
+      })
+      expect(response.status).toBe(200)
+      expect(seen).toEqual([
+        "Bearer rate-limited-fixture-key",
+        "Bearer successful-fixture-key",
+      ])
+      const events = await getTokenUsageEventsPage({
+        page: 1,
+        pageSize: 10,
+        period: "today",
+      })
+      expect(
+        events.items.filter((event) => event.provider_name === "metered"),
+      ).toMatchObject([
+        {
+          upstream_credential: `****-key (${getCredentialSlotId("successful-fixture-key")})`,
+          api_key_id: null,
+        },
+      ])
+    } finally {
+      await closeUsageStore()
+    }
+  })
+
+  test("balances Responses requests by root session across healthy keys", async () => {
+    const apiKeys = ["sk-first", "sk-second", "sk-third"]
+    writeTempConfig({
+      providers: {
+        balanced: {
+          type: "openai-responses",
+          baseUrl: "https://balanced.example/v1",
+          apiKeys,
+          apiKeyStrategy: "session-balanced",
+        },
+      },
+    })
+    const provider = getProviderConfig("balanced")
+    if (!provider) throw new Error("Expected test provider to resolve")
+    const fetchMock = mock((_url: unknown, init?: RequestInit) =>
+      Promise.resolve(
+        Response.json({
+          ...createResponsesResult("gpt-test"),
+          auth: new Headers(init?.headers).get("authorization"),
+        }),
+      ),
+    )
+    ;(globalThis as unknown as { fetch: typeof fetch }).fetch =
+      fetchMock as unknown as typeof fetch
+
+    const app = createServer()
+    const sendRequest = (sessionId: string, childId: string) =>
+      app.request("/v1/responses", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "session-id": sessionId,
+          "user-agent": "codex-cli/0.174.0",
+          "x-session-affinity": childId,
+        },
+        body: JSON.stringify({
+          model: "balanced/gpt-test",
+          input: "hello",
+          prompt_cache_key: "shared-cache-key",
+        }),
+      })
+
+    const selectedKeys = new Set<string>()
+    for (let index = 0; index < 24; index++) {
+      const sessionId = `session-${index}`
+      const responses = await Promise.all([
+        sendRequest(sessionId, "main"),
+        sendRequest(sessionId, "subagent"),
+      ])
+      // A fresh tracker and reordered configuration should pick the same key.
+      const selected = selectPreferredProviderConfig(
+        { ...provider, apiKeys: [...apiKeys].reverse() },
+        { sessionId, tracker: new UpstreamCooldownTracker() },
+      )
+      for (const response of responses) {
+        expect(response.status).toBe(200)
+        expect(await response.json()).toMatchObject({
+          auth: `Bearer ${selected.apiKey}`,
+        })
+      }
+      selectedKeys.add(selected.apiKey)
+    }
+
+    expect(selectedKeys).toEqual(new Set(apiKeys))
+    expect(selectPreferredProviderConfig(provider).apiKey).toBe("sk-first")
+  })
+
+  test("uses only the Entra token when static keys remain configured", async () => {
+    writeTempConfig({
+      providers: {
+        foundry: {
+          type: "openai-compatible",
+          authType: "azure-entra",
+          baseUrl: "https://example.openai.azure.com/openai",
+          apiKey: "stale-primary",
+          apiKeys: ["stale-backup"],
+        },
+      },
+    })
+    const provider = await resolveProviderConfig("foundry", () =>
+      Promise.resolve("entra-access-token"),
+    )
+    if (!provider) throw new Error("Expected Entra provider to resolve")
+
+    const seenAuthHeaders: Array<string | null> = []
+    const fetchMock = mock((_input: unknown, init?: RequestInit) => {
+      seenAuthHeaders.push(new Headers(init?.headers).get("authorization"))
+      return Promise.resolve(new Response(null, { status: 401 }))
+    })
+    ;(globalThis as unknown as { fetch: typeof fetch }).fetch =
+      fetchMock as unknown as typeof fetch
+
+    const response = await forwardProviderModels(provider, new Headers())
+
+    expect(response.status).toBe(401)
+    expect(seenAuthHeaders).toEqual(["Bearer entra-access-token"])
+    expect(selectPreferredProviderConfig(provider)).toBe(provider)
+  })
+
   test("provider-proxy and google services fail over across multiple API keys", async () => {
     const seenAuthHeaders: Array<string> = []
     const fetchMock = mock((_input: unknown, init?: RequestInit) => {
@@ -448,6 +827,208 @@ describe("provider forwarding multi-key failover integration", () => {
 })
 
 describe("modelMappings cross-provider failover across HTTP routes", () => {
+  test("balances model targets by root session only for configured aliases", async () => {
+    const targets = ["primary/gpt-test", "backup/gpt-test"]
+    writeTempConfig({
+      providers: {
+        primary: {
+          type: "openai-responses",
+          baseUrl: "https://primary.example/v1",
+          apiKey: "sk-primary",
+        },
+        backup: {
+          type: "openai-responses",
+          baseUrl: "https://backup.example/v1",
+          apiKey: "sk-backup",
+        },
+      },
+      modelMappings: { smart: targets, ordered: targets },
+      modelMappingStrategies: { smart: "session-balanced" },
+    })
+    globalThis.fetch = mock(() =>
+      Promise.resolve(Response.json(createResponsesResult("gpt-test"))),
+    ) as unknown as typeof fetch
+
+    const app = createServer()
+    const selectProvider = async (
+      model: string,
+      sessionId?: string,
+      childId?: string,
+    ) => {
+      const response = await app.request("/v1/responses", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...(sessionId ? { "session-id": sessionId } : {}),
+          ...(childId ? { "x-session-affinity": childId } : {}),
+        },
+        body: JSON.stringify({ model, input: "hello" }),
+      })
+      expect(response.status).toBe(200)
+      await response.json()
+      return response.headers.get(UPSTREAM_PROVIDER_HEADER)
+    }
+
+    const selected = new Set<string | null>()
+    for (let index = 0; index < 12; index++) {
+      const sessionId = `session-${index}`
+      const [main, child] = await Promise.all([
+        selectProvider("smart", sessionId, "main"),
+        selectProvider("smart", sessionId, "subagent"),
+      ])
+      expect(child).toBe(main)
+      selected.add(main)
+      expect(await selectProvider("ordered", sessionId)).toBe("primary")
+    }
+    expect(selected).toEqual(new Set(["primary", "backup"]))
+    expect(await selectProvider("smart")).toBe("primary")
+  })
+
+  test.each([
+    {
+      name: "Messages SSE with backup",
+      isMessages: true,
+      backupEnabled: true,
+    },
+    {
+      name: "Messages SSE with one target",
+      isMessages: true,
+      backupEnabled: false,
+    },
+    {
+      name: "Gemini SSE with backup",
+      isMessages: false,
+      backupEnabled: true,
+    },
+    {
+      name: "Gemini SSE with one target",
+      isMessages: false,
+      backupEnabled: false,
+    },
+  ])(
+    "$name handles an early Copilot WebSocket error",
+    async ({ isMessages, backupEnabled }) => {
+      const alias = "copilot-ws-alias"
+      const primary = "gpt-primary"
+      const backup = "gpt-backup"
+      const targets = backupEnabled ? [primary, backup] : [primary]
+      writeTempConfig({
+        useResponsesApiWebSocket: true,
+        modelMappings: { [alias]: backupEnabled ? targets : primary },
+      })
+
+      const originalModels = state.models
+      state.models = {
+        object: "list",
+        data: targets.map((model) => ({
+          ...createFallbackModel(model),
+          supported_endpoints: ["ws:/responses"],
+        })),
+      }
+      const createResponses = spyOn(
+        messagesApiFlowDependencies,
+        "createResponses",
+      ).mockImplementation((payload) =>
+        Promise.resolve(
+          (async function* () {
+            const result = createResponsesResult(payload.model)
+            const events: Array<ResponseStreamEvent> =
+              payload.model === primary ?
+                [
+                  {
+                    type: "error",
+                    code: "rate_limit_exceeded",
+                    message: "Primary model rate limited",
+                    param: null,
+                    sequence_number: 0,
+                    status_code: 429,
+                    headers: { "retry-after": "120" },
+                  },
+                ]
+              : [
+                  {
+                    type: "response.created",
+                    sequence_number: 0,
+                    response: { ...result, status: "in_progress" },
+                  },
+                  {
+                    type: "response.output_text.delta",
+                    sequence_number: 1,
+                    content_index: 0,
+                    output_index: 0,
+                    item_id: "msg-backup",
+                    delta: "answer from backup",
+                  },
+                  {
+                    type: "response.completed",
+                    sequence_number: 2,
+                    response: result,
+                  },
+                ]
+            for (const event of events) {
+              await Promise.resolve()
+              yield { event: event.type, data: JSON.stringify(event) }
+            }
+          })(),
+        ),
+      )
+
+      try {
+        const url =
+          isMessages ? "/v1/messages" : (
+            `/v1beta/models/${alias}:streamGenerateContent?alt=sse`
+          )
+        const response = await createServer().request(url, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(
+            isMessages ?
+              {
+                model: alias,
+                max_tokens: 16,
+                stream: true,
+                messages: [{ role: "user", content: "hello" }],
+              }
+            : { contents: [{ role: "user", parts: [{ text: "hello" }] }] },
+          ),
+        })
+        const body = await response.text()
+
+        expect(
+          createResponses.mock.calls.map(([payload, options]) => [
+            payload.model,
+            options.transport,
+          ]),
+        ).toEqual(targets.map((model) => [model, "websocket"]))
+        if (!backupEnabled) {
+          expect(response.status).toBe(429)
+          expect(response.headers.get("retry-after")).toBe("120")
+          expect(JSON.parse(body)).toMatchObject({
+            type: "error",
+            error: { message: "Primary model rate limited" },
+          })
+          return
+        }
+
+        expect(response.status).toBe(200)
+        expect(response.headers.get(UPSTREAM_MODEL_HEADER)).toBe(backup)
+        expect(body).toContain("answer from backup")
+        if (isMessages) {
+          expect(body).toContain("event: message_start")
+        }
+        expect(
+          upstreamCooldownTracker.getCooldownRemainingMs(
+            `route:${alias}`,
+            primary,
+          ),
+        ).toBeGreaterThan(60_000)
+      } finally {
+        createResponses.mockRestore()
+        state.models = originalModels
+      }
+    },
+  )
+
   test("fails over to the next model when the selected Codex account cannot refresh", async () => {
     writeTempConfig({
       providers: {
@@ -520,40 +1101,110 @@ describe("modelMappings cross-provider failover across HTTP routes", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2)
   })
 
-  test("executeWithModelTargetFailover cools down failing targets and promotes session winner", async () => {
-    const tracker = new UpstreamCooldownTracker({ now: () => 1_000_000 })
-    const tried: Array<string> = []
+  test.each(["failover", "session-balanced"] as const)(
+    "model target %s cools down failing targets and promotes the session winner",
+    async (strategy) => {
+      writeTempConfig({ modelMappingStrategies: { "smart-model": strategy } })
+      let now = 1_000_000
+      const tracker = new UpstreamCooldownTracker({ now: () => now })
+      const tried: Array<string> = []
 
-    const first = await executeWithModelTargetFailover({
-      requestedModel: "smart-model",
-      targets: ["p1/m1", "p2/m2"],
-      sessionId: "sess-route",
-      tracker,
-      execute: (target) => {
-        tried.push(target)
-        if (target === "p1/m1") {
-          return Promise.resolve(new Response("upstream down", { status: 503 }))
-        }
-        return Promise.resolve(Response.json({ target }))
+      const first = await executeWithModelTargetFailover({
+        requestedModel: "smart-model",
+        targets: ["p1/m1", "p2/m2"],
+        sessionId: "sess-route",
+        tracker,
+        execute: (target) => {
+          tried.push(target)
+          if (target === "p1/m1") {
+            return Promise.resolve(
+              new Response("upstream down", { status: 503 }),
+            )
+          }
+          return Promise.resolve(Response.json({ target }))
+        },
+      })
+
+      expect(first.targetModel).toBe("p2/m2")
+      expect(first.response.status).toBe(200)
+      expect(tried).toEqual(["p1/m1", "p2/m2"])
+
+      now += 31_000
+      expect(tracker.getCooldownRemainingMs("route:smart-model", "p1/m1")).toBe(
+        0,
+      )
+      const second = await executeWithModelTargetFailover({
+        requestedModel: "smart-model",
+        targets: ["p1/m1", "p2/m2"],
+        sessionId: "sess-route",
+        tracker,
+        execute: (target) => {
+          tried.push(target)
+          return Promise.resolve(Response.json({ target }))
+        },
+      })
+      expect(second.targetModel).toBe("p2/m2")
+      expect(tried).toEqual(["p1/m1", "p2/m2", "p2/m2"])
+    },
+  )
+
+  test("isolates Copilot cooldowns and fallback session pins between accounts", async () => {
+    writeTempConfig({
+      providers: {
+        backup: {
+          type: "openai-compatible",
+          baseUrl: "https://backup.example/v1",
+          apiKey: "backup-key",
+        },
       },
     })
+    const originalGitHubToken = state.githubToken
+    const copilotTarget = "gpt-copilot"
+    const backupTarget = "backup/model"
+    const routeOptions = {
+      requestedModel: "mixed-model",
+      targets: [copilotTarget, backupTarget],
+      sessionId: "shared-session",
+      tracker: new UpstreamCooldownTracker(),
+    }
+    const succeed = (target: string) =>
+      Promise.resolve(Response.json({ target }))
+    const pendingOldResponse = Promise.withResolvers<Response>()
+    try {
+      state.githubToken = "old-account-token"
+      const pending = executeWithModelTargetFailover({
+        ...routeOptions,
+        execute: (target) =>
+          target === copilotTarget ?
+            pendingOldResponse.promise
+          : succeed(target),
+      })
+      const limited = await executeWithModelTargetFailover({
+        ...routeOptions,
+        execute: (target) =>
+          target === copilotTarget ?
+            Promise.resolve(new Response(null, { status: 429 }))
+          : succeed(target),
+      })
 
-    expect(first.targetModel).toBe("p2/m2")
-    expect(first.response.status).toBe(200)
-    expect(tried).toEqual(["p1/m1", "p2/m2"])
+      state.githubToken = "new-account-token"
+      const switched = await executeWithModelTargetFailover({
+        ...routeOptions,
+        execute: succeed,
+      })
+      pendingOldResponse.resolve(new Response(null, { status: 429 }))
+      await pending
+      const afterLateFailure = await executeWithModelTargetFailover({
+        ...routeOptions,
+        execute: succeed,
+      })
 
-    const second = await executeWithModelTargetFailover({
-      requestedModel: "smart-model",
-      targets: ["p1/m1", "p2/m2"],
-      sessionId: "sess-route",
-      tracker,
-      execute: (target) => {
-        tried.push(target)
-        return Promise.resolve(Response.json({ target }))
-      },
-    })
-    expect(second.targetModel).toBe("p2/m2")
-    expect(tried).toEqual(["p1/m1", "p2/m2", "p2/m2"])
+      expect(limited.targetModel).toBe(backupTarget)
+      expect(switched.targetModel).toBe(copilotTarget)
+      expect(afterLateFailure.targetModel).toBe(copilotTarget)
+    } finally {
+      state.githubToken = originalGitHubToken
+    }
   })
 
   test("falls back across configured providers on /v1/chat/completions, /v1/messages, /v1/responses, and /v1beta/models with upstream headers", async () => {
@@ -796,9 +1447,15 @@ describe("modelMappings cross-provider failover across HTTP routes", () => {
       auth: {
         apiKeyConfigs: [
           {
-            id: "restricted",
-            key: "restricted-key",
-            name: "restricted",
+            id: "denied",
+            key: "denied-key",
+            name: "denied",
+            allowedModels: ["other/m-chat"],
+          },
+          {
+            id: "backup-only",
+            key: "backup-only-key",
+            name: "backup-only",
             allowedModels: ["backup/m-chat"],
           },
           {
@@ -853,10 +1510,10 @@ describe("modelMappings cross-provider failover across HTTP routes", () => {
 
     const app = createServer()
 
-    const restrictedRes = await app.request("/v1/chat/completions", {
+    const deniedRes = await app.request("/v1/chat/completions", {
       method: "POST",
       headers: {
-        authorization: "Bearer restricted-key",
+        authorization: "Bearer denied-key",
         "content-type": "application/json",
       },
       body: JSON.stringify({
@@ -864,7 +1521,7 @@ describe("modelMappings cross-provider failover across HTTP routes", () => {
         messages: [{ role: "user", content: "hi" }],
       }),
     })
-    expect(restrictedRes.status).toBe(403)
+    expect(deniedRes.status).toBe(403)
     expect(calledUrls).toHaveLength(0)
     expect(
       upstreamCooldownTracker.getCooldownRemainingMs(
@@ -872,7 +1529,35 @@ describe("modelMappings cross-provider failover across HTTP routes", () => {
         "primary/m-chat",
       ),
     ).toBe(0)
+    expect(
+      upstreamCooldownTracker.getCooldownRemainingMs(
+        "route:shared-alias",
+        "backup/m-chat",
+      ),
+    ).toBe(0)
 
+    const backupOnlyRes = await app.request("/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        authorization: "Bearer backup-only-key",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        model: "shared-alias",
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    })
+    expect(backupOnlyRes.status).toBe(200)
+    expect(backupOnlyRes.headers.get(UPSTREAM_PROVIDER_HEADER)).toBe("backup")
+    expect(calledUrls).toEqual(["https://backup.example/v1/chat/completions"])
+    expect(
+      upstreamCooldownTracker.getCooldownRemainingMs(
+        "route:shared-alias",
+        "primary/m-chat",
+      ),
+    ).toBe(0)
+
+    calledUrls.length = 0
     const fullRes = await app.request("/v1/chat/completions", {
       method: "POST",
       headers: {
@@ -887,6 +1572,265 @@ describe("modelMappings cross-provider failover across HTTP routes", () => {
     expect(fullRes.status).toBe(200)
     expect(fullRes.headers.get(UPSTREAM_PROVIDER_HEADER)).toBe("primary")
     expect(calledUrls).toEqual(["https://primary.example/v1/chat/completions"])
+  })
+
+  test("filters modelMappings candidates by API key allowedModels and quota before cooldown ordering", async () => {
+    const { state } = await import("~/lib/state")
+    const originalModels = state.models
+    writeTempConfig({
+      auth: {
+        apiKeyConfigs: [
+          {
+            id: "primary-only",
+            key: "primary-only-key",
+            name: "primary-only",
+            allowedModels: ["primary/m-chat"],
+          },
+          {
+            id: "quota-capped",
+            key: "quota-capped-key",
+            name: "quota-capped",
+            quota: { period: "day", amount: 10 },
+          },
+          {
+            id: "copilot-only",
+            key: "copilot-only-key",
+            name: "copilot-only",
+            allowedModels: ["github-copilot/claude-sonnet-4.6"],
+          },
+          {
+            id: "full",
+            key: "full-key",
+            name: "full",
+          },
+        ],
+      },
+      providers: {
+        primary: {
+          type: "openai-compatible",
+          baseUrl: "https://primary.example/v1",
+          apiKey: "sk-primary",
+          pricingCurrency: "USD",
+          models: {
+            "m-chat": {
+              type: "openai-compatible",
+              pricing: { input: 1, output: 2 },
+            },
+          },
+        },
+        backup: {
+          type: "openai-compatible",
+          baseUrl: "https://backup.example/v1",
+          apiKey: "sk-backup",
+          models: { "m-chat": { type: "openai-compatible" } },
+        },
+      },
+      modelMappings: {
+        "shared-alias": ["primary/m-chat", "backup/m-chat"],
+        "unpriced-alias": ["backup/m-chat", "backup/m-chat-2"],
+        "copilot-alias": ["claude-sonnet-4-6", "backup/m-chat"],
+      },
+    })
+
+    let primaryStatus = 503
+    const calledUrls: Array<string> = []
+    const fetchMock = mock((input: unknown) => {
+      const url = typeof input === "string" ? input : String(input)
+      calledUrls.push(url)
+      if (url.startsWith("https://primary.example") && primaryStatus !== 200) {
+        return Promise.resolve(
+          new Response("primary unavailable", { status: primaryStatus }),
+        )
+      }
+      return Promise.resolve(
+        Response.json({
+          id: "chatcmpl_ok",
+          object: "chat.completion",
+          created: 1,
+          model: "m-chat",
+          choices: [
+            {
+              index: 0,
+              message: { role: "assistant", content: "ok" },
+              finish_reason: "stop",
+            },
+          ],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        }),
+      )
+    })
+    ;(globalThis as unknown as { fetch: typeof fetch }).fetch =
+      fetchMock as unknown as typeof fetch
+
+    try {
+      const app = createServer()
+
+      // Full-access key puts primary/m-chat into global cooldown via 503 -> falls over to backup.
+      const fullFailoverRes = await app.request("/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer full-key",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          model: "shared-alias",
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      })
+      expect(fullFailoverRes.status).toBe(200)
+      expect(fullFailoverRes.headers.get(UPSTREAM_PROVIDER_HEADER)).toBe(
+        "backup",
+      )
+      expect(
+        upstreamCooldownTracker.getCooldownRemainingMs(
+          "route:shared-alias",
+          "primary/m-chat",
+        ),
+      ).toBeGreaterThan(0)
+
+      // While primary is still cooling and returning 429, primary-only key gets real 429 (not 403 from backup).
+      primaryStatus = 429
+      calledUrls.length = 0
+      const primaryStillLimitedRes = await app.request("/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer primary-only-key",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          model: "shared-alias",
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      })
+      expect(primaryStillLimitedRes.status).toBe(429)
+      expect(calledUrls).toEqual([
+        "https://primary.example/v1/chat/completions",
+      ])
+
+      // Once primary recovers while still in global cooldown, primary-only key succeeds on primary instead of hitting 403 on backup.
+      primaryStatus = 200
+      calledUrls.length = 0
+      const primaryRecoveredRes = await app.request("/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer primary-only-key",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          model: "shared-alias",
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      })
+      expect(primaryRecoveredRes.status).toBe(200)
+      expect(primaryRecoveredRes.headers.get(UPSTREAM_PROVIDER_HEADER)).toBe(
+        "primary",
+      )
+      expect(calledUrls).toEqual([
+        "https://primary.example/v1/chat/completions",
+      ])
+
+      // Re-cool primary/m-chat; quota-capped key skips unpriced backup/m-chat and succeeds on priced primary/m-chat.
+      upstreamCooldownTracker.recordFailure(
+        "route:shared-alias",
+        "primary/m-chat",
+        { kind: "transient", status: 503 },
+      )
+      calledUrls.length = 0
+      const quotaRes = await app.request("/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer quota-capped-key",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          model: "shared-alias",
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      })
+      expect(quotaRes.status).toBe(200)
+      expect(quotaRes.headers.get(UPSTREAM_PROVIDER_HEADER)).toBe("primary")
+      expect(calledUrls).toEqual([
+        "https://primary.example/v1/chat/completions",
+      ])
+
+      // Quota-capped key with no priced candidates gets 403 model_pricing_unavailable without upstream calls.
+      calledUrls.length = 0
+      const unpricedRes = await app.request("/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer quota-capped-key",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          model: "unpriced-alias",
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      })
+      expect(unpricedRes.status).toBe(403)
+      expect(await unpricedRes.json()).toMatchObject({
+        error: { code: "model_pricing_unavailable" },
+      })
+      expect(calledUrls).toHaveLength(0)
+
+      // Copilot target without provider prefix is normalized via findEndpointModel before permission filtering.
+      state.models = {
+        object: "list",
+        data: [
+          {
+            id: "claude-sonnet-4.6",
+            name: "Claude Sonnet 4.6",
+            object: "model",
+            vendor: "anthropic",
+            version: "test",
+            preview: false,
+            model_picker_enabled: true,
+            capabilities: {
+              family: "claude",
+              limits: {},
+              object: "model_capabilities",
+              supports: {},
+              tokenizer: "o200k_base",
+              type: "chat",
+            },
+          },
+        ],
+      }
+      const { requestContext } = await import("~/lib/http/request-context")
+      const copilotTried: Array<string> = []
+      const copilotTracker = new UpstreamCooldownTracker()
+      copilotTracker.recordFailure("route:copilot-alias", "claude-sonnet-4-6", {
+        kind: "rate_limit",
+        status: 429,
+      })
+      const copilotRes = await requestContext.run(
+        {
+          traceId: "copilot-filter-test",
+          startTime: Date.now(),
+          userAgent: "test",
+          sessionAffinity: undefined,
+          parentSessionId: undefined,
+          apiKey: {
+            id: "copilot-only",
+            key: "copilot-only-key",
+            allowedModels: ["github-copilot/claude-sonnet-4.6"],
+          },
+        },
+        () =>
+          executeWithModelTargetFailover({
+            requestedModel: "copilot-alias",
+            targets: ["claude-sonnet-4-6", "backup/m-chat"],
+            tracker: copilotTracker,
+            execute: (target) => {
+              copilotTried.push(target)
+              return Promise.resolve(Response.json({ target }))
+            },
+          }),
+      )
+      expect(copilotRes.targetModel).toBe("claude-sonnet-4-6")
+      expect(copilotTried).toEqual(["claude-sonnet-4-6"])
+    } finally {
+      state.models = originalModels
+    }
   })
 
   test("/v1/messages preserves claudeAutoModel mapping even when requested model uses array modelMappings", async () => {

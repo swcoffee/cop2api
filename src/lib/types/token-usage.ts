@@ -81,6 +81,7 @@ export interface PersistedTokenUsageEvent extends TokenUsageTiming {
   model: string
   output_tokens: number
   provider_name: string | null
+  root_session_id?: string | null
   session_id: string
   source: TokenUsageSource
   total_cost_nanos: number | null
@@ -89,6 +90,7 @@ export interface PersistedTokenUsageEvent extends TokenUsageTiming {
   trace_id: string
   user_agent: string
   user_id: string
+  upstream_credential?: string | null
   upstream_request_id?: string | null
 }
 
@@ -128,6 +130,7 @@ export interface TokenUsageEventRecord extends TokenUsageTiming {
   model: string
   output_tokens: number
   provider_name: string | null
+  root_session_id?: string | null
   session_id: string
   source: TokenUsageSource
   total_nano_aiu: number | null
@@ -135,6 +138,7 @@ export interface TokenUsageEventRecord extends TokenUsageTiming {
   trace_id: string
   user_agent: string
   user_id: string
+  upstream_credential?: string | null
 }
 
 export interface TokenUsageSummary {
@@ -147,6 +151,7 @@ export interface TokenUsageSummary {
     start_utc: string
   }
   totals: TokenUsageTotals
+  upstreamCredentials?: Array<TokenUsageUpstreamCredential>
 }
 
 export interface TokenUsageDailyBucket {
@@ -188,11 +193,24 @@ export interface TokenUsagePage<T> {
 export type TokenUsageEventsPage = TokenUsagePage<TokenUsageEventRecord>
 export type TokenUsageSessionsPage = TokenUsagePage<TokenUsageSessionSummary>
 
-export interface TokenUsagePageInput {
+export interface TokenUsageUpstreamCredential {
+  provider: string
+  credential: string
+}
+
+export interface TokenUsageFilter {
+  apiKeyId?: string | null
+  upstreamCredential?: TokenUsageUpstreamCredential
+}
+
+export interface TokenUsageQuery extends TokenUsageFilter {
+  includeUpstreamCredentials?: boolean
+}
+
+export interface TokenUsagePageInput extends TokenUsageQuery {
   page: number
   pageSize: number
   period: TokenUsagePeriod
-  apiKeyId?: string | null
 }
 
 export interface VideoUsageJob {
@@ -200,8 +218,11 @@ export interface VideoUsageJob {
   request_id: string
   api_key_id: string
   api_key_name: string | null
+  upstream_credential?: string | null
+  oauth_account_id?: string | null
   model: string
   trace_id: string
+  root_session_id?: string | null
   session_id: string
   settled: number
   next_poll_at_ms: number | null

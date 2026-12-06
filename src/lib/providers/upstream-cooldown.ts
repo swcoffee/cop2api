@@ -69,6 +69,14 @@ export function resolveActiveSessionId(): string | undefined {
   return sessionAffinity || undefined
 }
 
+export function hashSessionCandidate(sessionId: string, candidateId: string) {
+  return createHash("sha256")
+    .update(sessionId)
+    .update("\0")
+    .update(candidateId)
+    .digest()
+}
+
 function clampRetryAfterMs(delayMs: number): number | undefined {
   if (!Number.isFinite(delayMs) || delayMs <= 0) {
     return undefined
@@ -329,13 +337,23 @@ export class UpstreamCooldownTracker {
     return `${scope}\0${sessionId}`
   }
 
+  private isStrikeRetentionExpired(
+    entry: CooldownEntry,
+    nowMs: number,
+  ): boolean {
+    return entry.until + MAX_RATE_LIMIT_COOLDOWN_MS <= nowMs
+  }
+
   getCooldownRemainingMs(scope: string, candidateId: string): number {
     const key = this.cooldownKey(scope, candidateId)
     const entry = this.cooldowns.get(key)
     if (!entry) return 0
-    const remaining = entry.until - this.now()
+    const nowMs = this.now()
+    const remaining = entry.until - nowMs
     if (remaining <= 0) {
-      this.cooldowns.delete(key)
+      if (this.isStrikeRetentionExpired(entry, nowMs)) {
+        this.cooldowns.delete(key)
+      }
       return 0
     }
     return remaining
@@ -363,7 +381,9 @@ export class UpstreamCooldownTracker {
       if (entry && entry.until > nowMs) {
         cooling.push({ candidate, until: entry.until })
       } else {
-        if (entry) this.cooldowns.delete(key)
+        if (entry && this.isStrikeRetentionExpired(entry, nowMs)) {
+          this.cooldowns.delete(key)
+        }
         healthy.push(candidate)
       }
     }
@@ -397,7 +417,7 @@ export class UpstreamCooldownTracker {
     const key = this.cooldownKey(scope, candidateId)
     const previous = this.cooldowns.get(key)
     const strikes =
-      previous && previous.until + MAX_RATE_LIMIT_COOLDOWN_MS > nowMs ?
+      previous && !this.isStrikeRetentionExpired(previous, nowMs) ?
         previous.strikes + 1
       : 1
     const cooldownMs = computeCooldownMs(failure, strikes)
@@ -441,6 +461,20 @@ export class UpstreamCooldownTracker {
       candidateId,
       expiresAt: nowMs + SESSION_AFFINITY_TTL_MS,
     })
+  }
+
+  clearScope(scope: string): void {
+    const prefix = `${scope}\0`
+    for (const key of this.cooldowns.keys()) {
+      if (key.startsWith(prefix)) {
+        this.cooldowns.delete(key)
+      }
+    }
+    for (const pinKey of this.sessionPins.keys()) {
+      if (pinKey.startsWith(prefix)) {
+        this.sessionPins.delete(pinKey)
+      }
+    }
   }
 
   clear(): void {

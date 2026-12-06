@@ -8,6 +8,7 @@ import type {
   TokenUsageEventsPage,
   TokenUsagePageInput,
   TokenUsagePeriod,
+  TokenUsageQuery,
   TokenUsageSessionsPage,
   TokenUsageSummary,
   VideoUsageJob,
@@ -15,6 +16,12 @@ import type {
 
 export interface UsageDatabaseOperations {
   writeTokenUsageEvent: (event: PersistedTokenUsageEvent) => Promise<boolean>
+  resolveOAuthSessionAccount: (
+    provider: string,
+    apiKeyId: string,
+    sessionId: string,
+    preferredAccountId?: string,
+  ) => Promise<string | undefined>
   writeTokenUsageTiming: (
     timing: Pick<
       RequestTiming,
@@ -24,12 +31,12 @@ export interface UsageDatabaseOperations {
   getTokenUsageSummary: (
     period: TokenUsagePeriod,
     nowMs: number,
-    apiKeyId?: string | null,
+    query?: TokenUsageQuery,
   ) => Promise<TokenUsageSummary>
   getTokenUsageDailySummary: (
     period: TokenUsagePeriod,
     nowMs: number,
-    apiKeyId?: string | null,
+    query?: TokenUsageQuery,
   ) => Promise<TokenUsageDailySummary>
   getTokenUsageEventsPage: (
     input: TokenUsagePageInput,

@@ -11,6 +11,7 @@ import {
 } from "~/lib/config"
 import { PATHS } from "~/lib/storage/paths"
 import { requestContext } from "~/lib/http/request-context"
+import { getCredentialSlotId } from "~/lib/providers/upstream-cooldown"
 import { openSqliteDatabase } from "~/lib/storage/sqlite"
 import { state } from "~/lib/state"
 import {
@@ -256,6 +257,7 @@ describe("video routes", () => {
     expect((await getApiKeyQuotaUsage(key)).usedAmount).toBe(0)
     await closeUsageStore()
 
+    providerConfig.apiKey = "rotated-xai-key"
     fetchMock.mockImplementation(() =>
       Promise.resolve(Response.json(doneResult)),
     )
@@ -266,7 +268,11 @@ describe("video routes", () => {
       remainingAmount: 8.87,
     })
     expect((await events()).items).toMatchObject([
-      { api_key_id: "owner", trace_id: "video-key" },
+      {
+        api_key_id: "owner",
+        trace_id: "video-key",
+        upstream_credential: getCredentialSlotId("xai-key"),
+      },
     ])
     await pruneTokenUsageEvents({
       nowMs: Date.now() + 2 * 86_400_000,
@@ -286,6 +292,27 @@ describe("video routes", () => {
     await closeUsageStore()
     expect((await getApiKeyQuotaUsage(key)).usedAmount).toBe(1.13)
     expect((await events()).items).toHaveLength(0)
+  })
+
+  test("records the video generation credential without a gateway API key", async () => {
+    const app = createServer()
+    const generation = await app.request("/v1/videos/generations", {
+      method: "POST",
+      body: JSON.stringify({ model, prompt: "A paper boat" }),
+    })
+    expect(generation.status).toBe(200)
+    await settlePendingVideoUsage(
+      new AbortController().signal,
+      Date.now() + 60_000,
+    )
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    providerConfig.apiKey = "different-poll-key"
+    fetchMock.mockResolvedValueOnce(Response.json(doneResult))
+    expect((await app.request("/v1/videos/video-job")).status).toBe(200)
+    expect((await events()).items).toMatchObject([
+      { api_key_id: null, upstream_credential: getCredentialSlotId("xai-key") },
+    ])
   })
 
   test("resumes settlement for jobs stored in legacy pending usage events", async () => {
@@ -317,6 +344,52 @@ describe("video routes", () => {
     fetchMock.mockResolvedValueOnce(Response.json(doneResult))
     await settlePendingVideoUsage(new AbortController().signal)
     expect(getUpstreamUrl(0)).toBe("https://api.x.ai/v1/videos/legacy-job")
+    expect((await getApiKeyQuotaUsage(key)).usedAmount).toBe(1.13)
+  })
+
+  test("defers unavailable OAuth jobs so newer jobs can settle", async () => {
+    videoUsageSettlementDependencies.resolveProviderConfig = (
+      _name,
+      _getAzureAccessToken,
+      options,
+    ) => {
+      if (options?.oauthAccountId === "removed") {
+        return Promise.reject(new Error("Bound xAI account is unavailable"))
+      }
+      return Promise.resolve(
+        options?.oauthAccountId === "unconfigured" ? null : providerConfig,
+      )
+    }
+    const key = { id: "video-owner", key: "test-key" }
+    const accounts = [
+      "removed",
+      "removed",
+      "unconfigured",
+      "unconfigured",
+      "healthy",
+    ]
+    for (const [index, accountId] of accounts.entries()) {
+      await saveVideoUsageJob({
+        provider_name: "xai",
+        request_id: `video-${index}`,
+        api_key_id: key.id,
+        api_key_name: null,
+        oauth_account_id: accountId,
+        model: doneResult.model,
+        trace_id: "video-trace",
+        session_id: "video-session",
+      })
+    }
+
+    const { signal } = new AbortController()
+    const pollTime = Date.now() + 10_000
+    fetchMock.mockResolvedValueOnce(Response.json(doneResult))
+    await settlePendingVideoUsage(signal, pollTime)
+    expect(fetchMock).not.toHaveBeenCalled()
+
+    await settlePendingVideoUsage(signal, pollTime + 5_000)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(getUpstreamUrl(0)).toBe("https://api.x.ai/v1/videos/video-4")
     expect((await getApiKeyQuotaUsage(key)).usedAmount).toBe(1.13)
   })
 

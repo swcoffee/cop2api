@@ -270,6 +270,10 @@ const zh: Locale = {
     progress: '更新下载进度',
     actionFailed: '更新操作失败，请重试。',
   },
+  routingStrategy: {
+    failover: '顺序故障转移',
+    sessionBalanced: '按会话负载均衡',
+  },
   providers: {
     title: 'Provider 管理',
     close: '关闭',
@@ -287,6 +291,8 @@ const zh: Locale = {
     empty: '暂无已配置的 Provider，可先在授权页添加。',
     enabled: '已启用',
     disabled: '已停用',
+    apiKeyStrategy: '上游 API Key 策略',
+    apiKeyStrategyHelp: '此 Provider 配置多个 API Key 时生效。',
     selection: 'Coding Agent 展示模型',
     auto: '自动',
     selected: '指定模型',
@@ -309,6 +315,11 @@ const zh: Locale = {
   auth: {
     subtitle: '选择 Provider 授权或配置',
     githubAuth: '使用 GitHub 授权',
+    copilotAccounts: 'GitHub Copilot 账号',
+    copilotNoAccounts: '尚未添加 GitHub Copilot 账号',
+    copilotLoginInProgress: 'GitHub 登录正在进行中。',
+    copilotAccountSaved: '账号已保存，点击「使用」即可切换。',
+    copilotAccountSelected: '账号已选中，网关将在下次启动时使用。',
     codexAuth: '使用 OpenAI Codex 授权',
     xaiAuth: '使用 xAI 授权（SuperGrok）',
     xaiAccounts: 'xAI 账号',
@@ -438,6 +449,8 @@ const zh: Locale = {
     refreshing: '刷新中…',
     refresh: '刷新',
     tokenUsage: 'Token 使用',
+    upstreamCredential: '上游凭证',
+    allUpstreamCredentials: '全部上游凭证',
     tokenUsageAllModels: '全部模型',
     tokenUsageCacheRead: '缓存读',
     tokenUsageCacheWrite: '缓存写',
@@ -763,7 +776,8 @@ const zh: Locale = {
   },
   advancedConfig: {
     modelMappingsDesc:
-      '将请求模型名映射为另一个模型 ID 或 provider/model（多个目标用逗号分隔，按顺序自动降级兜底）。所有接口共用。',
+      '将请求模型名映射为模型 ID 或 provider/model。多个目标用逗号分隔，可为聊天请求选择目标分配方式。',
+    targetStrategy: '目标选择策略',
     addMapping: '新增映射',
     mapCodex: 'Codex 一键映射',
     mapCopilot: 'GitHub Copilot 一键映射',
