@@ -12,13 +12,16 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 
-import type { ResolvedProviderConfig } from "~/lib/config"
+import type { ResolvedProviderConfig } from "@copilot-api/runtime/config"
 import { fromClaudeDiscoveryModelId } from "~/lib/catalog/claude-models"
 import { CODEX_MODEL_CATALOG_MAX_BYTES } from "~/lib/catalog/codex-model-catalog"
-import { installModelsDevCatalog } from "~/lib/catalog/models-dev-cache"
-import { PATHS } from "~/lib/storage/paths"
-import { defaultConfig, invalidateConfigCache } from "~/lib/config/config-store"
-import type { ModelsResponse } from "~/lib/types/models"
+import { installModelsDevCatalog } from "@copilot-api/runtime/catalog/models-dev-cache"
+import { PATHS } from "@copilot-api/runtime/storage/paths"
+import {
+  defaultConfig,
+  invalidateConfigCache,
+} from "@copilot-api/runtime/config/config-store"
+import type { ModelsResponse } from "@copilot-api/core/types/models"
 import type { CodexModelsResponse } from "~/lib/types/codex-models"
 import {
   isOpencodeUserAgent,
@@ -30,10 +33,10 @@ import {
   modelsDevReleaseModelsFixture,
   modelsDevCatalogFixture,
   modelsDevProviderCatalogFixture,
-} from "./fixtures/models-dev-catalog"
+} from "@copilot-api/runtime/testing/models-dev-catalog"
 
-const actualConfigModule = await import("~/lib/config")
-const actualTokenModule = await import("~/lib/auth/token")
+const actualConfigModule = await import("@copilot-api/runtime/config")
+const actualTokenModule = await import("@copilot-api/runtime/auth/token")
 
 let enabledProviders: Array<string> = []
 let providerConfigs: Record<
@@ -74,7 +77,7 @@ function enableCodexCatalog() {
   state.codexAccountId = "account-123"
 }
 
-await mock.module("~/lib/config", () => ({
+await mock.module("@copilot-api/runtime/config", () => ({
   ...actualConfigModule,
   getProviderConfig: (provider: string) => providerConfigs[provider] ?? null,
   getRawProviderConfig: (provider: string) => providerConfigs[provider] ?? null,
@@ -82,7 +85,7 @@ await mock.module("~/lib/config", () => ({
   listEnabledProviders: () => enabledProviders,
 }))
 
-await mock.module("~/lib/auth/token", () => ({
+await mock.module("@copilot-api/runtime/auth/token", () => ({
   ...actualTokenModule,
   setupCodexToken: () => {
     if (codexSetupError) return Promise.reject(codexSetupError)
@@ -90,7 +93,7 @@ await mock.module("~/lib/auth/token", () => ({
   },
 }))
 
-const { state } = await import("~/lib/state")
+const { state } = await import("@copilot-api/runtime/state")
 const { googleRoutes } = await import("~/routes/google/route")
 const { modelRoutes } = await import("~/routes/models/route")
 const { providerModelRoutes } = await import("~/routes/provider/models/route")
@@ -1919,7 +1922,7 @@ describe("model routes", () => {
       state.models = createCopilotModels(["claude-sonnet-4.6"])
       state.models.data[0].capabilities.supports.vision = false
       state.models.data[0].capabilities.limits.vision = {
-        supported_media_types: mediaTypes,
+        supported_media_types: [...mediaTypes],
       }
       providerConfigs["github-copilot"] = {
         ...createProviderConfig("github-copilot", "https://copilot.example"),
@@ -2208,7 +2211,9 @@ describe("model routes", () => {
       })
       const { data } = (await response.json()) as { data: Array<OpencodeModel> }
       expect(data[0].id).toBe(`dashscope/${modelId}`)
-      expect(data[0].variants.map((variant) => variant.id)).toEqual(efforts)
+      expect(data[0].variants.map((variant) => variant.id)).toEqual([
+        ...efforts,
+      ])
       expect(data[0].variants.at(-1)?.body).toEqual({
         reasoning: { effort: efforts.at(-1) },
       })
@@ -2660,7 +2665,11 @@ describe("model routes", () => {
     "omits a Codex alias only when its bare name maps to that same model: %j",
     async ({ source, target, expectedSlugs }) => {
       enableCodexCatalog()
-      if (target !== undefined) modelMappings[source] = target
+      if (target !== undefined) {
+        modelMappings[source] =
+          typeof target === "string" ? target : [...target]
+        setRouteConfig({ listedModelMappings: [source] })
+      }
       for (const fullCatalog of [false, true]) {
         const response = await createApp(false).request("/models", {
           headers: {
@@ -2670,7 +2679,9 @@ describe("model routes", () => {
         })
         expect(response.status).toBe(200)
         const body = (await response.json()) as CodexModelsResponse
-        expect(body.models.map((model) => model.slug)).toEqual(expectedSlugs)
+        expect(body.models.map((model) => model.slug)).toEqual([
+          ...expectedSlugs,
+        ])
         expect(body.models[0]).toMatchObject({
           display_name: "GPT Native",
           model_messages: { instructions_template: "Native instructions" },
@@ -4553,6 +4564,8 @@ describe("model routes", () => {
       "disabled-provider": "offline/model-a",
       "claude-sonnet-4-6": "opencode-go/hy3",
     }
+    setRouteConfig({ listedModelMappings: Object.keys(modelMappings) })
+    modelMappings["unlisted-sonnet"] = "claude-sonnet-4.6"
 
     const response = await createApp().request("/v1/models", {
       headers: { "user-agent": "opencode/2.0" },
@@ -4657,6 +4670,7 @@ describe("model routes", () => {
       "my-image": "github-copilot/gpt-image-2.5-flare",
       "missing-model": "unknown/model",
     }
+    setRouteConfig({ listedModelMappings: Object.keys(modelMappings) })
 
     const response = await createApp().request("/v1/models", {
       headers: { "user-agent": "claude-cli/2.1.258 (external, cli)" },
@@ -4751,6 +4765,13 @@ describe("model routes", () => {
       "team-image": "github-copilot/gpt-image-2.5-flare",
     }
 
+    for (const userAgent of ["curl/8.0", "DeepSeek-CLI/1.0"]) {
+      const ids = await getDiscoveredModelIds("/v1/models", userAgent)
+      expect(ids).toContain("claude-sonnet-4-6")
+      expect(ids).not.toContain("team-default")
+    }
+    setRouteConfig({ listedModelMappings: Object.keys(modelMappings) })
+
     const defaultRes = await createApp().request("/v1/models", {
       headers: { "user-agent": "curl/8.0" },
     })
@@ -4767,11 +4788,13 @@ describe("model routes", () => {
       "team-unselected",
       "team-image",
     ])
+    expect(defaultBody.data[0]).not.toHaveProperty("is_model_mapping")
     expect(
       defaultBody.data.find((model) => model.id === "team-default"),
     ).toMatchObject({
       id: "team-default",
       display_name: "team-default",
+      is_model_mapping: true,
       name: "team-default",
       claude_model_id: "team-default[1m]",
       context_window: 200_000,
@@ -4881,6 +4904,14 @@ describe("model routes", () => {
       "gpt-native": "custom/qwen-plus",
     }
 
+    const defaultIds = await getDiscoveredModelIds(
+      "/v1/models",
+      "codex-tui/0.166.0",
+    )
+    expect(defaultIds).toContain("gpt-native")
+    expect(defaultIds).not.toContain("my-review")
+    setRouteConfig({ listedModelMappings: Object.keys(modelMappings) })
+
     const response = await createApp(false).request(
       "/models?client_version=0.166.0",
       {
@@ -4948,6 +4979,7 @@ describe("model routes", () => {
       },
     }
     modelMappings = { "only-when-codex-enabled": "codex/gpt-5.4" }
+    setRouteConfig({ listedModelMappings: Object.keys(modelMappings) })
     const disabledRes = await createApp(false).request(
       "/models?client_version=0.166.0",
       {
@@ -5023,6 +5055,8 @@ describe("model routes", () => {
       "team-hidden": "gpt-hidden",
       "team-missing": "unknown/model",
     }
+    setRouteConfig({ listedModelMappings: Object.keys(modelMappings) })
+    modelMappings["team-internal"] = "claude-sonnet-4.6"
 
     const app = new Hono().route("/v1beta/models", googleRoutes)
     const response = await app.request("/v1beta/models")
@@ -5054,9 +5088,8 @@ describe("model routes", () => {
   })
 
   test("appendMappedModels selects the first target from multi-target arrays and enforces single-hop deduplication", async () => {
-    const { appendMappedModels } = await import(
-      "~/routes/models/model-discovery"
-    )
+    const { appendMappedModels } =
+      await import("~/routes/models/model-discovery")
     const base = [
       { id: "model-a", label: "Model A", tokens: 128_000 },
       { id: "model-b", label: "Model B", tokens: 64_000 },
@@ -5088,6 +5121,7 @@ describe("model routes", () => {
         " untrimmed ": "model-a",
         "empty-target": ["", "   "],
       },
+      includeUnlistedModelMappings: true,
     })
 
     expect(result.addedIds).toEqual(["multi-target"])

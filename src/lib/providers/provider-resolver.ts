@@ -2,21 +2,25 @@ import {
   getRawProviderConfig,
   getProviderConfig,
   type ResolvedProviderConfig,
-} from "~/lib/config"
+} from "@copilot-api/runtime/config"
 import {
   parseProviderModelAlias,
   type ProviderModelAlias,
 } from "~/lib/catalog/provider-model"
-import { HTTPError } from "~/lib/http/http-error"
-import { state } from "~/lib/state"
+import { HTTPError } from "@copilot-api/runtime/http/http-error"
+import { state } from "@copilot-api/runtime/state"
 import { getCodexSessionCredentials } from "~/lib/auth/codex-session-auth"
-import { setupCodexToken } from "~/lib/auth/token"
-import { getXaiAuthContext } from "~/lib/auth/xai-token"
+import { setupCodexToken } from "@copilot-api/runtime/auth/token"
+import { getXaiAuthContext } from "@copilot-api/runtime/auth/xai-token"
 import {
   getXaiSessionAccount,
   unavailableOAuthSessionAccount,
 } from "~/lib/auth/oauth-session-account"
-import { XAI_API_BASE_URL } from "~/lib/auth/oauth/xai"
+import { XAI_API_BASE_URL } from "@copilot-api/runtime/auth/oauth/xai"
+import {
+  getRequestUpstreamQuotaTarget,
+  setRequestUpstreamQuotaTarget,
+} from "~/lib/providers/upstream-quota-cooldown"
 
 const AZURE_OPENAI_SCOPE = "https://cognitiveservices.azure.com/.default"
 
@@ -34,9 +38,8 @@ let cachedAzureAccessTokenProvider: Promise<AzureAccessTokenProvider> | null =
 async function getAzureAccessTokenProvider(): Promise<AzureAccessTokenProvider> {
   cachedAzureAccessTokenProvider ??= (async () => {
     try {
-      const { DefaultAzureCredential, getBearerTokenProvider } = await import(
-        "@azure/identity"
-      )
+      const { DefaultAzureCredential, getBearerTokenProvider } =
+        await import("@azure/identity")
       return getBearerTokenProvider(
         new DefaultAzureCredential(),
         AZURE_OPENAI_SCOPE,
@@ -90,7 +93,7 @@ function toCodexRefreshHttpError(error: unknown): HTTPError | null {
 export async function resolveProviderConfig(
   providerName: string,
   getAzureAccessToken: () => Promise<string> = getDefaultAzureAccessToken,
-  options?: { oauthAccountId?: string },
+  options?: { oauthAccountId?: string; skipOAuthSession?: boolean },
 ): Promise<ResolvedProviderConfig | null> {
   const normalizedProviderName = providerName.trim()
   if (!normalizedProviderName) {
@@ -105,7 +108,10 @@ export async function resolveProviderConfig(
 
     let credentials: Awaited<ReturnType<typeof getCodexSessionCredentials>>
     try {
-      credentials = await getCodexSessionCredentials()
+      credentials =
+        options?.skipOAuthSession ? undefined : (
+          await getCodexSessionCredentials()
+        )
       if (!credentials) await setupCodexToken()
     } catch (error) {
       if (isMissingCodexCredentialsError(error)) {
@@ -131,7 +137,9 @@ export async function resolveProviderConfig(
 
   const providerConfig = getProviderConfig(normalizedProviderName)
   if (providerConfig?.name === "xai" && providerConfig.authType === "oauth2") {
-    const accountId = options?.oauthAccountId ?? (await getXaiSessionAccount())
+    const accountId =
+      options?.oauthAccountId
+      ?? (options?.skipOAuthSession ? undefined : await getXaiSessionAccount())
     const auth = await getXaiAuthContext(accountId)
     if (accountId && !auth) throw unavailableOAuthSessionAccount("xai")
     return auth ?
@@ -180,6 +188,10 @@ export async function ensureConfiguredProviderModelAlias(
     return null
   }
 
+  setRequestUpstreamQuotaTarget(
+    alias.model,
+    getRequestUpstreamQuotaTarget().serviceTier,
+  )
   return (await resolveConfig(alias.provider)) ? alias : null
 }
 

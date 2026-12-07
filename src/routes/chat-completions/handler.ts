@@ -4,7 +4,7 @@ import type { Context } from "hono"
 import { streamSSE, type SSEMessage } from "hono/streaming"
 
 import { guardChatCompletionsStream } from "~/lib/http/chat-completions-stream"
-import { resolveMappedModelTargets } from "~/lib/config"
+import { resolveMappedModelTargets } from "@copilot-api/runtime/config"
 import { recordChatCompletionFirstToken } from "~/lib/http/first-token"
 import { createHandlerLogger, debugJson } from "~/lib/logger"
 import { findEndpointModel } from "~/lib/catalog/models"
@@ -26,7 +26,7 @@ import type {
   Tool,
 } from "~/lib/types/chat-completions"
 import { createChatCompletions } from "~/services/copilot/create-chat-completions"
-import { resolveCopilotRequestRuntime } from "~/lib/providers/copilot-runtime"
+import { resolveCopilotRequestRuntime } from "~/services/copilot/runtime"
 import {
   executeWithModelTargetFailover,
   withUpstreamResponseHeaders,

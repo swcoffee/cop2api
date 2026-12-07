@@ -3,32 +3,33 @@ import type { Context } from "hono"
 import {
   getBuiltinProviderImageModelRecords,
   getBuiltinProviderModelRecords,
-} from "~/lib/catalog/builtin-provider-models"
+} from "@copilot-api/runtime/catalog/builtin-provider-models"
 import {
+  getConfig,
   getModelMappings,
   getRawProviderConfig,
   listEnabledProviders,
   type ProviderConfig,
   type ResolvedProviderConfig,
-} from "~/lib/config"
+} from "@copilot-api/runtime/config"
 import {
   GITHUB_COPILOT_PROVIDER,
   isGitHubCopilotAvailable,
   isGitHubCopilotEnabled,
-} from "~/lib/providers/github-copilot-provider"
+} from "@copilot-api/runtime/providers/github-copilot-provider"
 import { createHandlerLogger } from "~/lib/logger"
 import { withModelDisplayName } from "~/lib/catalog/model-display-name"
 import { toClientModelId } from "~/lib/catalog/models"
-import { getModelsDevModel } from "~/lib/catalog/models-dev-cache"
+import { getModelsDevModel } from "@copilot-api/runtime/catalog/models-dev-cache"
 import {
   getLocalProviderModelRecords,
   isProviderModelVisible,
   resolveProviderModelsDevId,
-} from "~/lib/catalog/provider-model-catalog"
+} from "@copilot-api/runtime/catalog/provider-model-catalog"
 import { resolveProviderConfig } from "~/lib/providers/provider-resolver"
-import { getProviderAgentModels } from "~/lib/config/provider-management"
-import { state } from "~/lib/state"
-import type { Model } from "~/lib/types/models"
+import { getProviderAgentModels } from "@copilot-api/runtime/config/provider-management"
+import { state } from "@copilot-api/runtime/state"
+import type { Model } from "@copilot-api/core/types/models"
 import { getModels as getCodexModels } from "~/services/codex/get-models"
 import { forwardProviderModels } from "~/services/providers/provider-proxy"
 
@@ -268,6 +269,7 @@ type ProviderModelSelector = (
 
 interface ModelSelectors {
   includeImageModels?: boolean
+  includeUnlistedModelMappings?: boolean
   selectCopilotModels?: (models: Array<Model>) => Array<Model>
   selectProviderModels?: ProviderModelSelector
 }
@@ -329,7 +331,9 @@ async function getProviderModels(
   includeImageModels = false,
 ): Promise<Array<ClientModel>> {
   try {
-    const providerConfig = await resolveProviderConfig(provider)
+    const providerConfig = await resolveProviderConfig(provider, undefined, {
+      skipOAuthSession: true,
+    })
     if (!providerConfig) return []
 
     const upstreamModels =
@@ -389,6 +393,12 @@ export interface AppendMappedModelsOptions<T> {
     modelsById: ReadonlyMap<string, T>,
   ) => T | undefined
   modelMappings?: Record<string, ModelMappingValue>
+  includeUnlistedModelMappings?: boolean
+}
+
+export function getListedModelMappingIds(): ReadonlySet<string> {
+  const ids = getConfig().listedModelMappings
+  return new Set(Array.isArray(ids) ? ids : [])
 }
 
 export function appendMappedModels<T>(
@@ -397,7 +407,11 @@ export function appendMappedModels<T>(
 ): { models: Array<T>; addedIds: Array<string> } {
   const mappings = options.modelMappings ?? getModelMappings()
   const entries = Object.entries(mappings)
-  if (entries.length === 0) {
+  const listedIds =
+    options.includeUnlistedModelMappings ? undefined : (
+      getListedModelMappingIds()
+    )
+  if (entries.length === 0 || listedIds?.size === 0) {
     return { models, addedIds: [] }
   }
 
@@ -412,6 +426,7 @@ export function appendMappedModels<T>(
   const mappedModels: Array<T> = []
   const addedIds: Array<string> = []
   for (const [alias, rawTarget] of entries) {
+    if (listedIds && !listedIds.has(alias)) continue
     const targetId = resolvePrimaryMappedTarget(rawTarget)
     if (!alias || alias !== alias.trim() || !targetId || seenIds.has(alias)) {
       continue
@@ -447,6 +462,7 @@ function cloneMappedClientModel(
     ...target,
     id: alias,
     display_name: alias,
+    is_model_mapping: true,
     ...(typeof target.name === "string" ? { name: alias } : {}),
     ...(typeof target.claude_model_id === "string" ?
       { claude_model_id: alias.endsWith("[1m]") ? alias : `${alias}[1m]` }
@@ -514,6 +530,7 @@ export async function getAggregatedModels(
   return appendMappedModels(deduplicated, {
     getId: (model) => model.id,
     cloneModel: cloneMappedClientModel,
+    includeUnlistedModelMappings: selectors.includeUnlistedModelMappings,
   }).models
 }
 

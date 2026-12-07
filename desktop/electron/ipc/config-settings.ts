@@ -1,12 +1,17 @@
 import { ipcMain } from 'electron'
 
-import { invalidateConfigCache } from '../../../src/lib/config/config-store'
-import { saveProviderManagementConfig } from '../../../src/lib/config/provider-management'
+import { withConfigMutation } from '@copilot-api/runtime/config/config-mutation'
+import { invalidateConfigCache } from '@copilot-api/runtime/config/config-store'
+import {
+  deleteProviderManagementConfig,
+  saveProviderManagementConfig,
+} from '@copilot-api/runtime/config/provider-management'
+import { readToken } from '../auth'
 import { detectBunRuntime } from '../bun-runtime'
 import { configEditorReply } from '../config-editor'
 import { tMain } from '../i18n'
 import { getDesktopProviderManagementConfig } from '../provider-management'
-import { loadProviderModelOptions } from '../provider-model-options'
+import { loadProviderModelOptions } from '@copilot-api/runtime/catalog/provider-model-options'
 import { readServerKeysConfig } from '../server-auth-config'
 import { getHost, getPort, isRunning, startServer } from '../server-manager'
 import { shouldRestartServerForSettings } from '../settings-runtime'
@@ -115,9 +120,31 @@ export function registerConfigAndSettingsIpcHandlers({
     return getDesktopProviderManagementConfig()
   })
   ipcMain.handle('config:save-provider-management', (_event, input: unknown) =>
-    saveAndRefreshConfig(() =>
-      getDesktopProviderManagementConfig(saveProviderManagementConfig(input)),
+    saveAndRefreshConfig(async () =>
+      getDesktopProviderManagementConfig(
+        await withConfigMutation(() => saveProviderManagementConfig(input)),
+      ),
     ),
+  )
+  ipcMain.handle(
+    'config:delete-provider-management',
+    (_event, name: unknown, revision: unknown) =>
+      saveAndRefreshConfig(async () => {
+        if (typeof name !== 'string') {
+          throw new Error('Provider name must be a string')
+        }
+        if (revision !== undefined && typeof revision !== 'string') {
+          throw new Error('Invalid config revision.')
+        }
+        const updated = await deleteProviderManagementConfig(
+          name,
+          async () => ({
+            hasGitHubCopilot: Boolean(await readToken()),
+            revision,
+          }),
+        )
+        return await getDesktopProviderManagementConfig(updated)
+      }),
   )
   ipcMain.handle('config:get-provider-model-options', () =>
     loadProviderModelOptions(),

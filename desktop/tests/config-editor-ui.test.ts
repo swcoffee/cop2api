@@ -15,8 +15,8 @@ import type {
 import {
   defaultConfig,
   type AppConfig,
-} from '../../src/lib/config/config-store'
-import type { ConfigEditorReply } from '../src/lib/config-editor-errors'
+} from '@copilot-api/runtime/config/config-store'
+import type { ConfigEditorReply } from '@copilot-api/core/config-editor-errors'
 
 let win: Window
 let root: Root
@@ -323,7 +323,7 @@ describe('Desktop config editor', () => {
     await click('Add mapping')
     const inputs = () => [
       ...container.querySelectorAll<HTMLInputElement>(
-        '#config-panel-form section input',
+        '#config-panel-form section input:not([type="checkbox"])',
       ),
     ]
     // The new row is inserted right under the add button, not after the list.
@@ -366,6 +366,35 @@ describe('Desktop config editor', () => {
     ).toBeUndefined()
   })
 
+  test('defaults mapping visibility switches to off and saves opt-in changes', async () => {
+    documentFixture.content = JSON.stringify({
+      modelMappings: {
+        'team-fast': 'codex/gpt-6-sol',
+        internal: 'codex/gpt-6-astra',
+      },
+    })
+    await render(true)
+    const switches = () => [
+      ...container.querySelectorAll<HTMLInputElement>(
+        '#config-panel-form section input[role="switch"]',
+      ),
+    ]
+    expect(switches().map(({ checked }) => checked)).toEqual([false, false])
+    await act(async () => switches()[0].click())
+    expect(save).not.toHaveBeenCalled()
+    await click('Save and apply')
+    expect(JSON.parse(save.mock.calls[0][0].content)).toMatchObject({
+      listedModelMappings: ['team-fast'],
+    })
+    expect(switches().map(({ checked }) => checked)).toEqual([true, false])
+
+    await act(async () => switches()[0].click())
+    await click('Save and apply')
+    expect(JSON.parse(save.mock.calls[1][0].content)).toMatchObject({
+      listedModelMappings: [],
+    })
+  })
+
   test('saves the strategy for distinct model targets through the shared configuration draft', async () => {
     documentFixture.content = JSON.stringify({
       modelMappings: { 'alias.model': 'custom/one' },
@@ -405,13 +434,14 @@ describe('Desktop config editor', () => {
     })
   })
 
-  test('moves and removes mapped strategies with their rows and resets the mapping group', async () => {
+  test('moves and removes strategy and visibility settings with their mapping rows', async () => {
     documentFixture.content = JSON.stringify({
       modelMappings: { 'alias.v1': ['custom/one', 'custom/two'] },
       modelMappingStrategies: {
         'alias.v1': 'session-balanced',
         future: 'failover',
       },
+      listedModelMappings: ['alias.v1'],
     })
     await render()
     const panel = container.querySelector('#config-panel-form section')!
@@ -424,12 +454,14 @@ describe('Desktop config editor', () => {
         'alias.v2': 'session-balanced',
         future: 'failover',
       },
+      listedModelMappings: ['alias.v2'],
     })
     await click('Remove')
     await click('Save configuration')
     expect(JSON.parse(save.mock.calls[1][0].content)).toEqual({
       modelMappings: {},
       modelMappingStrategies: { future: 'failover' },
+      listedModelMappings: [],
     })
     await click('Reset group to defaults')
     await click('Save configuration')

@@ -78,6 +78,8 @@
   - `authType`：可选，控制上游认证方式。普通 provider 支持 `x-api-key`、`x-goog-api-key`、`authorization` 和 `azure-entra`。Google provider 默认 `x-goog-api-key`；Anthropic provider 默认 `x-api-key`；OpenAI 兼容和 OpenAI Responses provider 默认 `authorization`。`authorization` 会发送 `Authorization: Bearer <apiKey>`。`azure-entra` 使用 Azure Identity 的 `DefaultAzureCredential` 和 `https://cognitiveservices.azure.com/.default` scope 获取并发送 Bearer token，不需要配置 `apiKey`。Azure OpenAI v1 endpoint 可配置为 `{ "type": "openai-compatible", "baseUrl": "https://<resource-name>.openai.azure.com/openai", "authType": "azure-entra" }`。本地可先执行 `az login`，在 Azure 中可使用托管身份，也可设置标准的 `AZURE_TENANT_ID`、`AZURE_CLIENT_ID` 和 `AZURE_CLIENT_SECRET` 环境变量。`oauth2` 仅用于内置 `codex` 和 `xai` provider，分别由 `auth login --provider codex` 和 `auth login --provider xai` 自动配置。
   - `accountId`：用于内置 `codex` 和 `xai` provider，记录当前选中的账号。CLI 或桌面端切换账号时自动更新。
   - `accountStrategy`：用于 `providers.github-copilot`、`providers.codex` 和 `providers.xai` 下保存的 OAuth 账号。默认值 `"default"` 使用手动选中的账号。登录后，可在相应 provider 配置中加入 `"accountStrategy": "session-balanced"`。网关优先按根会话 ID 分配账号，其次使用会话亲和 ID。两者都没有时，继续使用手动选中的账号。GitHub Copilot 的启动参数和环境变量令牌仍优先。
+  - `accountStrategy` 和 `apiKeyStrategy` 都支持 `"client-key-balanced"`。使用同一个网关 API Key 的不同会话优先走同一个上游 OAuth 账号或 API Key。没有网关 Key 时按会话分配。
+  - 上游明确返回额度耗尽时，网关按重置时间或下一次重试时间冷却对应凭据。能确定限额作用于某个模型或档位时，冷却只在该范围内生效。新 OAuth 会话的选号和 API Key 池的选路会跳过冷却中的凭据，已有 OAuth 会话保留绑定。所有候选都在额度冷却时，网关返回带 `Retry-After` 的 `429`。额度冷却与会话绑定保存在同一个 SQLite 文件中。
   - 会话均衡按 provider、网关 Key ID 和会话 ID 将账号绑定存入 SQLite。重启网关或添加账号后，已有会话继续使用原账号。原账号不可用时，可重新登录该账号或开启新会话。客户端提供根会话 ID 时，用量事件会在 `root_session_id` 中记录它。
   - `pricingCurrency`：可选，显式配置 token 单价的币种，例如 `USD` 或 `CNY`。快捷 provider 默认 DashScope、DeepSeek 为 `CNY`，Codex、xAI、Kimi、OpenCode Go、OpenRouter 为 `USD`。models.dev 目录价格始终按 USD 使用。费用按币种分别汇总，不做汇率换算。
   - `models`：可选，按模型 ID 配置的映射。每个键为请求中的模型名，值支持：
@@ -100,6 +102,8 @@
 ### 模型映射与辅助请求
 
 - **modelMappings：** 把客户端发送的模型名替换为另一个模型名或有序回退列表。适用于顶层 `POST /v1/messages`、`POST /v1/messages/count_tokens`、`POST /v1/responses`、`POST /v1/chat/completions`、`POST /v1beta/models/{model}:generateContent`、`POST /v1beta/models/{model}:streamGenerateContent`、`POST /v1/images/generations`、`POST /v1/images/edits`、`POST /v1/videos/generations` 和 `POST /v1/alpha/search` 请求，这些接口共用同一份 `sourceModel -> target` 规则，模型名必须完全匹配。默认映射为 `codex-auto-review -> codex/codex-auto-review` 和 `gpt-reserve -> codex/gpt-reserve`；省略该字段、保留为 `{}` 或配置其他模型时，都会补齐缺少的默认映射。同名项以用户配置为准，启动和保存映射时会将合并结果写回 `config.json`。如需取消某条默认重写，可将其映射到自身，例如 `"gpt-reserve": "gpt-reserve"`。`source` 必须是非空字符串，`target` 可以是单个非空字符串，也可以是非空有序字符串数组（自动去重，仅剩 1 项时会折叠为字符串）。目标可以是普通模型 ID，也可以是 `provider/model` 形式的别名，例如 `dashscope/qwen3.6-plus`；重写发生在 provider alias 解析之前。这些映射不再按接口区分。`GET/POST /admin/config/model-mappings` 管理接口读写的也只有这个字段。
+
+  设置 `"listedModelMappings": ["team-fast"]` 后，如果目标模型可被发现，模型目录就会列出 `team-fast`。也可以在**模型映射**里勾选每条规则的**在模型列表显示**。所有映射别名默认隐藏，包括升级前已有的别名。请求该 ID 时仍按映射转发。目录中已有的同名模型沿用原有显示规则。
 
   当目标配置为数组时，顶层生成接口（`POST /v1/messages`、`POST /v1/responses`、`POST /v1/chat/completions` 以及 `POST /v1beta/models/{model}:generateContent` / `:streamGenerateContent`）会读取该别名可选的 `modelMappingStrategies` 配置。默认策略 `"failover"` 按数组顺序选择候选。`"session-balanced"` 按会话 ID 的哈希把不同会话分配给健康目标，优先使用根会话 ID。无会话 ID 时按数组顺序选择。
 

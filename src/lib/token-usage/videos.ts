@@ -1,11 +1,11 @@
-import type { ResolvedProviderConfig } from "~/lib/config"
+import type { ResolvedProviderConfig } from "@copilot-api/runtime/config"
 import { getRequestOAuthSessionAccount } from "~/lib/auth/oauth-session-account"
 import { requestContext } from "~/lib/http/request-context"
-import { getProviderUpstreamCredential } from "~/lib/providers/upstream-credential"
+import { getProviderUpstreamCredential } from "@copilot-api/runtime/providers/upstream-credential"
 
 import { recordTokenUsageEvent, resolveTokenUsageSessionId } from "./index"
 import { xaiUsdTicksToCost } from "./pricing"
-import type { VideoUsageJob } from "~/lib/types/token-usage"
+import type { VideoUsageJob } from "@copilot-api/core/types/token-usage"
 import {
   saveVideoUsageJob,
   stopPollingVideoUsageJob,
@@ -69,9 +69,9 @@ export async function recordVideoResultUsage(
         request_id: result.request_id,
         api_key_id: context.apiKey?.id ?? "",
         api_key_name: context.apiKey?.name ?? null,
-        upstream_credential: getProviderUpstreamCredential(
-          options.providerConfig,
-        ),
+        upstream_credential:
+          context.upstreamCredentials?.get(options.providerConfig.name)
+          ?? getProviderUpstreamCredential(options.providerConfig),
         oauth_account_id:
           sessionAccount === accountId ? sessionAccount : undefined,
         model: options.defaultModel,

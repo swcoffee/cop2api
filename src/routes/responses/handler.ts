@@ -5,7 +5,7 @@ import { streamSSE } from "hono/streaming"
 import {
   isResponsesApiWebSearchEnabled as isConfiguredResponsesApiWebSearchEnabled,
   resolveMappedModelTargets,
-} from "~/lib/config"
+} from "@copilot-api/runtime/config"
 import { createHandlerLogger, debugJson, debugJsonTail } from "~/lib/logger"
 import { recordResponsesFirstToken } from "~/lib/http/first-token"
 import { findEndpointModel } from "~/lib/catalog/models"
@@ -15,6 +15,7 @@ import { setPluginRequestModel } from "~/lib/http/request-events"
 import { readResponsesStreamEvent } from "~/lib/http/responses-stream-event"
 import { writeSSEIfConnected } from "~/lib/http/sse"
 import { isCodexUserAgent } from "~/routes/models/codex-models"
+import { isOpencodeUserAgent } from "~/routes/models/opencode-models"
 import {
   handleProviderResponsesForProvider,
   providerResponsesHandlerDependencies,
@@ -38,7 +39,8 @@ import type {
   ResponsesTransport,
 } from "~/lib/types/responses"
 import { createResponses as createCopilotResponses } from "~/services/copilot/create-responses"
-import { resolveCopilotRequestRuntime } from "~/lib/providers/copilot-runtime"
+import { resolveCopilotRequestRuntime } from "~/services/copilot/runtime"
+import { setRequestUpstreamQuotaTarget } from "~/lib/providers/upstream-quota-cooldown"
 import { createResponsesErrorServerSentEventChunk } from "~/services/responses-websocket-helpers"
 import {
   executeWithModelTargetFailover,
@@ -93,6 +95,7 @@ export const handleResponses = async (c: Context) => {
   const { response } = await executeWithModelTargetFailover({
     requestedModel,
     targets,
+    quotaTarget: { serviceTier: originalPayload.service_tier ?? undefined },
     clientSignal: c.req.raw.signal,
     execute: (targetModel) =>
       handleResponsesForTarget(
@@ -143,6 +146,7 @@ const handleResponsesForTarget = async (
     "copilot",
   )
   if (taskTitleModel) payload.model = taskTitleModel
+  setRequestUpstreamQuotaTarget(payload.model)
   const publicModel = taskTitleModel ?? requestedModel
 
   debugJson(logger, "Responses request payload:", payload)
@@ -458,8 +462,16 @@ const shouldFallbackToMessages = (
   selectedModel: { supported_endpoints?: Array<string> } | undefined,
   responsesTransport: ResponsesTransport | null,
 ): boolean => {
-  if (isCodexUserAgent(c.req.header("user-agent"))) {
+  const userAgent = c.req.header("user-agent")
+  if (isCodexUserAgent(userAgent)) {
     return !(modelId.startsWith("gpt") || modelId.startsWith("codex"))
+  }
+
+  if (
+    isOpencodeUserAgent(userAgent)
+    && !(modelId.startsWith("gpt") || modelId.startsWith("codex"))
+  ) {
+    return true
   }
 
   if (responsesTransport) {

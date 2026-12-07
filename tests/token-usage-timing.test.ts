@@ -21,7 +21,7 @@ import {
 import { requestContext, type RequestTiming } from "~/lib/http/request-context"
 import { requestEventsMiddleware } from "~/lib/http/request-events"
 import { writeSSEIfConnected } from "~/lib/http/sse"
-import { state } from "~/lib/state"
+import { state } from "@copilot-api/runtime/state"
 import { openSqliteDatabase } from "~/lib/storage/sqlite"
 import {
   closeUsageStore,
@@ -202,9 +202,8 @@ describe("persisted request timing", () => {
     { type: "response.failed", named: false },
   ])("tracks actual Responses timing: %j", async ({ type, named }) => {
     const { createServer } = await import("~/server")
-    const { responsesHandlerDependencies } = await import(
-      "~/routes/responses/handler"
-    )
+    const { responsesHandlerDependencies } =
+      await import("~/routes/responses/handler")
     const original = { ...responsesHandlerDependencies }
     responsesHandlerDependencies.resolveMappedModelTargets = (model) => [model]
     responsesHandlerDependencies.findEndpointModel = (id) => ({
@@ -699,9 +698,8 @@ describe("Codex Fast usage recording", () => {
         handleProviderResponsesForProvider,
         providerResponsesHandlerDependencies,
       } = await import("~/routes/provider/responses/handler")
-      const { codexResponsesDependencies } = await import(
-        "~/services/codex/create-responses"
-      )
+      const { codexResponsesDependencies } =
+        await import("~/services/codex/create-responses")
       const originalState = { ...state }
       const plan = Promise.withResolvers<Response>()
       const stream = mode !== "json"

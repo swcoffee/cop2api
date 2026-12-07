@@ -10,8 +10,12 @@ import type {
   ResponsesStream,
 } from "~/lib/types/responses"
 
-import { type ModelConfig, type ResolvedProviderConfig } from "~/lib/config"
+import {
+  type ModelConfig,
+  type ResolvedProviderConfig,
+} from "@copilot-api/runtime/config"
 import { logCodexRateLimitsEvent } from "~/lib/providers/codex-rate-limit"
+import { observeProviderResponsesQuota } from "~/lib/providers/upstream-quota-cooldown"
 
 import { HTTPError } from "~/lib/http/error"
 import { recordResponsesFirstToken } from "~/lib/http/first-token"
@@ -154,7 +158,10 @@ export const handleOpenAIResponsesProviderWebSearchMessages = async (
       errorMessagePrefix: `${provider} web search responses stream`,
       parseEvent: (data) =>
         parseResponsesProviderStreamChunk(data, providerConfig),
-      upstreamResponse: createResponsesHttpEventStream(upstreamResponse),
+      upstreamResponse: observeProviderResponsesQuota(
+        createResponsesHttpEventStream(upstreamResponse),
+        upstreamResponse,
+      ),
       logger,
     })
     return respondWebSearchProviderMessagesJson(c, {
@@ -314,7 +321,10 @@ export const handleOpenAIResponsesProviderMessages = async (
       provider,
       providerConfig,
       upstreamResponse: createResponsesSafeStream(
-        createResponsesHttpEventStream(upstreamResponse),
+        observeProviderResponsesQuota(
+          createResponsesHttpEventStream(upstreamResponse),
+          upstreamResponse,
+        ),
       ),
       usageEndpoint,
     })

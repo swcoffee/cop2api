@@ -4,11 +4,13 @@ import {
 } from "~/lib/http/request-context"
 import { Hono, type Context } from "hono"
 
-import { resolveMappedModel } from "~/lib/config"
+import { resolveMappedModel } from "@copilot-api/runtime/config"
 import { forwardError } from "~/lib/http/error"
 import { createHandlerLogger, debugJson } from "~/lib/logger"
 import { parseProviderModelAlias } from "~/lib/catalog/provider-model"
 import { resolveProviderConfig } from "~/lib/providers/provider-resolver"
+import { selectProviderConfigByUpstreamCredential } from "@copilot-api/runtime/providers/upstream-credential"
+import { setRequestUpstreamQuotaTarget } from "~/lib/providers/upstream-quota-cooldown"
 import { recordVideoResultUsage } from "~/lib/token-usage/videos"
 import { getVideoUsageJob } from "~/lib/video-settlement"
 import { createProviderProxyResponse } from "~/services/providers/provider-proxy"
@@ -96,12 +98,22 @@ async function handleVideos(
           403,
         )
     }
-    const providerConfig =
+    if (videoRequest.operation === "generations") {
+      setRequestUpstreamQuotaTarget(videoRequest.payload.model)
+    }
+    const resolvedConfig =
       job?.oauth_account_id ?
         await videoRouteDependencies.resolveProviderConfig("xai", undefined, {
           oauthAccountId: job.oauth_account_id,
         })
       : await videoRouteDependencies.resolveProviderConfig("xai")
+    const providerConfig =
+      resolvedConfig ?
+        selectProviderConfigByUpstreamCredential(
+          resolvedConfig,
+          job?.upstream_credential,
+        )
+      : null
     if (!providerConfig) {
       return c.json(
         {

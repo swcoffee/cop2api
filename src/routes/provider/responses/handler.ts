@@ -7,11 +7,15 @@ import {
   type ModelConfig,
   type ProviderType,
   resolveProviderConfigForModel,
-} from "~/lib/config"
+} from "@copilot-api/runtime/config"
 import { HTTPError } from "~/lib/http/error"
 import { recordResponsesFirstToken } from "~/lib/http/first-token"
 import { createHandlerLogger, debugJson } from "~/lib/logger"
 import { resolveProviderConfig } from "~/lib/providers/provider-resolver"
+import {
+  observeProviderResponsesQuota,
+  setRequestUpstreamQuotaTarget,
+} from "~/lib/providers/upstream-quota-cooldown"
 import { requestContext } from "~/lib/http/request-context"
 import {
   readResponsesStreamEvent,
@@ -27,6 +31,7 @@ import {
 import { hasAnyToken } from "~/lib/token-usage/normalize"
 import { isResponsesStream } from "~/lib/utils"
 import { isCodexUserAgent } from "~/routes/models/codex-models"
+import { isOpencodeUserAgent } from "~/routes/models/opencode-models"
 import {
   applyDefaultReasoningSummary,
   applyResponsesApiContextManagement,
@@ -85,6 +90,7 @@ export async function handleProviderResponsesForProvider(
     provider,
   )
   if (taskTitleModel) payload.model = taskTitleModel
+  setRequestUpstreamQuotaTarget(payload.model, payload.service_tier)
   const publicModel = taskTitleModel ?? options.publicModel ?? payload.model
 
   debugJson(logger, "Responses request payload:", {
@@ -282,7 +288,8 @@ const shouldFallbackToMessages = (
     return true
   }
 
-  if (isCodexUserAgent(c.req.header("user-agent"))) {
+  const userAgent = c.req.header("user-agent")
+  if (isCodexUserAgent(userAgent) || isOpencodeUserAgent(userAgent)) {
     return !(modelId.startsWith("gpt") || modelId.startsWith("codex"))
   }
 
@@ -471,4 +478,9 @@ const getResponsesStreamEventUsage = (
 }
 
 const getResponsesEvents = (response: Response): ResponsesStream =>
-  createResponsesSafeStream(createResponsesHttpEventStream(response))
+  createResponsesSafeStream(
+    observeProviderResponsesQuota(
+      createResponsesHttpEventStream(response),
+      response,
+    ),
+  )

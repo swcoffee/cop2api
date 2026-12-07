@@ -286,8 +286,10 @@ const en = {
     actionFailed: 'Could not complete the update action. Please try again.',
   },
   routingStrategy: {
+    defaultAccount: 'Selected account',
     failover: 'Ordered failover',
     sessionBalanced: 'Balance by session',
+    clientKeyBalanced: 'Balance by gateway key',
   },
   providers: {
     title: 'Providers',
@@ -309,6 +311,9 @@ const en = {
     disabled: 'Disabled',
     apiKeyStrategy: 'Upstream API key strategy',
     apiKeyStrategyHelp: 'Applies when this provider has multiple API keys.',
+    accountStrategy: 'Account strategy',
+    accountStrategyHelp:
+      'Applies when this provider has multiple saved accounts.',
     selection: 'Models shown in Coding Agent',
     auto: 'Automatic',
     selected: 'Selected models',
@@ -330,6 +335,25 @@ const en = {
     savedRefreshed: 'Saved. The running server refreshed its configuration.',
     save: 'Save',
     saving: 'Saving…',
+    delete: 'Delete',
+    deleting: 'Deleting…',
+    deleted: 'Provider deleted.',
+    deletedRefreshed:
+      'Deleted. The running server refreshed its configuration.',
+    deleteDisabledOnlyHint: 'Disable this provider before deleting it.',
+    deleteSaveDisableFirstHint:
+      'Save the disabled state before deleting this provider.',
+    deleteMinOneHint: 'At least one provider must remain configured.',
+    deleteExternalHint:
+      'Configured via CLI or environment variable; cannot be deleted here.',
+    deleteConfirmTitle: 'Delete provider',
+    deleteConfirmBody:
+      'Delete "{name}"? This removes its configuration and API keys and cannot be undone.',
+    deleteConfirmOAuthBody:
+      'Delete "{name}"? This removes its configuration and saved local OAuth accounts and cannot be undone.',
+    deleteConfirmUnsavedHint: 'Unsaved changes on this page will be discarded.',
+    deleteConfirmAction: 'Confirm delete',
+    cancel: 'Cancel',
   },
   auth: {
     subtitle: 'Choose a provider to authorize or configure',
@@ -405,6 +429,14 @@ const en = {
     tokenInvalid: 'Invalid token, please try again',
     waitingCodexAuth:
       'Open the authorization page in your browser and finish within 2 minutes.',
+    codexRemoteCallbackHint:
+      'Running remotely or in Docker? After signing in, your browser redirects to a localhost:1455 URL that cannot load — copy that full address bar URL or code and paste it below.',
+    codexRemoteCallbackPlaceholder:
+      'http://localhost:1455/auth/callback?code=...',
+    codexRemoteCallbackSubmit: 'Submit callback',
+    codexRemoteCallbackSubmitting: 'Submitting…',
+    copilotExternalOverride:
+      'GitHub Copilot is currently using a token from an environment variable or CLI flag. Remove that override before switching accounts.',
     cancelCodexAuth: 'Cancel authorization',
     cancelling: 'Cancelling…',
     loginConsent: 'By signing in you authorize access to Copilot API',
@@ -843,6 +875,7 @@ const en = {
       'Could not load quick mappings. Reopen this section to retry.',
     sourceModel: 'Requested model',
     targetModel: 'Target model',
+    listMapping: 'Show in model lists',
     remove: 'Remove',
     validationIncomplete:
       'Each mapping row must include both a requested model and a target model.',

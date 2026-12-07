@@ -1,6 +1,7 @@
 import { Worker } from "node:worker_threads"
 
-import type { ApiKeyQuotaBucket } from "../types/api-key"
+import type { UpstreamQuotaTarget } from "@copilot-api/runtime/http/request-context-store"
+import type { ApiKeyQuotaBucket } from "@copilot-api/core/types/api-key"
 import type {
   PersistedTokenUsageEvent,
   RequestTiming,
@@ -12,16 +13,32 @@ import type {
   TokenUsageSessionsPage,
   TokenUsageSummary,
   VideoUsageJob,
-} from "../types/token-usage"
+} from "@copilot-api/core/types/token-usage"
+import type { UpstreamQuotaCooldown } from "./quota-cooldowns-db"
 
 export interface UsageDatabaseOperations {
   writeTokenUsageEvent: (event: PersistedTokenUsageEvent) => Promise<boolean>
   resolveOAuthSessionAccount: (
     provider: string,
     apiKeyId: string,
-    sessionId: string,
-    preferredAccountId?: string,
-  ) => Promise<string | undefined>
+    sessionId: string | undefined,
+    preferredAccountIds: Array<string>,
+    target: UpstreamQuotaTarget,
+    now: number,
+    persist?: boolean,
+  ) => Promise<{ accountId?: string; retryAt?: number }>
+  readUpstreamQuotaCooldowns: (
+    provider: string,
+    target: UpstreamQuotaTarget,
+    now: number,
+  ) => Promise<Array<UpstreamQuotaCooldown>>
+  writeUpstreamQuotaCooldown: (
+    provider: string,
+    credentialId: string,
+    target: UpstreamQuotaTarget,
+    retryAt: number,
+    now: number,
+  ) => Promise<void>
   writeTokenUsageTiming: (
     timing: Pick<
       RequestTiming,
@@ -94,8 +111,7 @@ export type UsageWorkerResponse<Name extends UsageOperation = UsageOperation> =
   {
     id: number
   } & (
-    | { ok: true; value: OperationResult[Name] }
-    | { ok: false; error: string }
+    { ok: true; value: OperationResult[Name] } | { ok: false; error: string }
   )
 
 interface PendingOperation {
@@ -194,7 +210,9 @@ export class UsageWorker implements UsageWorkerClient {
       else pending?.reject(new Error(response.error))
       this.unrefWhenIdle()
     })
-    this.worker.on("error", (error) => this.fail(error))
+    this.worker.on("error", (error: unknown) =>
+      this.fail(error instanceof Error ? error : new Error(String(error))),
+    )
     this.worker.on("exit", (code) =>
       this.fail(new Error(`SQLite usage worker exited with code ${code}`)),
     )

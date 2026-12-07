@@ -1,8 +1,8 @@
 import consola from "consola"
 import { events } from "fetch-event-stream"
 
-import type { CompactType } from "~/lib/http/compact"
-import type { SubagentMarker } from "~/lib/http/subagent"
+import type { CompactType } from "@copilot-api/runtime/http/compact"
+import type { SubagentMarker } from "@copilot-api/runtime/http/subagent"
 import type {
   AnthropicMessagesPayload,
   AnthropicResponse,
@@ -15,15 +15,18 @@ import {
   prepareForCompact,
   prepareInteractionHeaders,
   prepareMessageProxyHeaders,
-} from "~/lib/providers/api-config"
-import { getUpstreamTransportConfig } from "~/lib/config"
-import { logCopilotRateLimits } from "~/lib/providers/copilot-rate-limit"
+} from "@copilot-api/runtime/providers/api-config"
+import { getUpstreamTransportConfig } from "@copilot-api/runtime/config"
+import { logCopilotRateLimits } from "@copilot-api/runtime/providers/copilot-rate-limit"
 import { HTTPError } from "~/lib/http/error"
 import {
   requestContext,
   setPluginRequestActualModel,
 } from "~/lib/http/request-context"
-import { resolveCopilotRequestRuntime } from "~/lib/providers/copilot-runtime"
+import {
+  observeCopilotHttpQuota,
+  resolveCopilotRequestRuntime,
+} from "~/services/copilot/runtime"
 import { fetchUpstreamWithLifecycle } from "~/services/upstream-http"
 
 export type MessagesStream = ReturnType<typeof events>
@@ -158,6 +161,7 @@ export const createMessages = async (
   logCopilotRateLimits(response.headers)
 
   if (!response.ok) {
+    await observeCopilotHttpQuota(response, payload.model)
     consola.error("Failed to create messages", response)
     throw new HTTPError("Failed to create messages", response)
   }

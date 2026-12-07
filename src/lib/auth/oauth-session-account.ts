@@ -1,35 +1,53 @@
-import { getRawProviderConfig } from "~/lib/config"
-import { readXaiCredentialStore } from "~/lib/auth/xai-token"
-import { HTTPError } from "~/lib/http/http-error"
+import { getRawProviderConfig } from "@copilot-api/runtime/config"
+import { readXaiCredentialStore } from "@copilot-api/runtime/auth/xai-token"
+import { HTTPError } from "@copilot-api/runtime/http/http-error"
 import {
   requestContext,
   type RequestContext,
-} from "~/lib/http/request-context-store"
+} from "@copilot-api/runtime/http/request-context-store"
 import {
   hashSessionCandidate,
   resolveActiveSessionId,
-} from "~/lib/providers/upstream-cooldown"
+  upstreamClientKeyAffinity,
+} from "@copilot-api/runtime/providers/upstream-cooldown"
+import {
+  getRequestUpstreamQuotaTarget,
+  isBalancedAccountStrategy,
+  quotaCooldownError,
+} from "~/lib/providers/upstream-quota-cooldown"
 import { getUsageWorker } from "~/lib/token-usage/runtime"
 
 type OAuthProvider = "github-copilot" | "codex" | "xai"
 
+interface CachedRequestAccount {
+  targetKey: string | undefined
+  pending: Promise<string | undefined>
+}
+
 const requestAccounts = new WeakMap<
   RequestContext,
-  Map<OAuthProvider, Promise<string | undefined>>
+  Map<OAuthProvider, CachedRequestAccount>
 >()
+
+export function getOAuthRequestCacheKey(): string | undefined {
+  if (resolveActiveSessionId()) return undefined
+  const { model, serviceTier } = getRequestUpstreamQuotaTarget()
+  return `${model ?? ""}\0${serviceTier ?? ""}`
+}
 
 export function getRequestOAuthSessionAccount(provider: OAuthProvider) {
   const request = requestContext.getStore()
-  return request && requestAccounts.get(request)?.get(provider)
+  return request && requestAccounts.get(request)?.get(provider)?.pending
 }
 
-export function getXaiSessionAccount() {
+export function getXaiSessionAccount(options?: { persist?: boolean }) {
   return resolveOAuthSessionAccount(
     "xai",
     async () =>
       (await readXaiCredentialStore())?.accounts.map(
         ({ accountId }) => accountId,
       ) ?? [],
+    options,
   )
 }
 
@@ -47,41 +65,61 @@ export function unavailableOAuthSessionAccount(provider: OAuthProvider) {
 export async function resolveOAuthSessionAccount(
   provider: OAuthProvider,
   listAccountIds: () => Promise<Array<string>>,
+  options?: { persist?: boolean },
 ): Promise<string | undefined> {
   const request = requestContext.getStore()
   if (!request) return
+  const sessionId = resolveActiveSessionId()
+  const targetKey = sessionId ? undefined : getOAuthRequestCacheKey()
   const accounts = requestAccounts.get(request)
   const cached = accounts?.get(provider)
-  if (cached) return await cached
+  if (cached && cached.targetKey === targetKey) return await cached.pending
 
-  const sessionId = resolveActiveSessionId()
   const config = getRawProviderConfig(provider)
+  const clientKeyId = request.apiKey?.id
+  const affinityKey =
+    config?.accountStrategy === "client-key-balanced" ?
+      upstreamClientKeyAffinity(clientKeyId, sessionId)
+    : sessionId
   if (
-    !sessionId
-    || config?.accountStrategy !== "session-balanced"
-    || config.enabled === false
+    !affinityKey
+    || !isBalancedAccountStrategy(config?.accountStrategy)
+    || config?.enabled === false
   ) {
     return
   }
 
+  const persist = options?.persist !== false
+  const target = getRequestUpstreamQuotaTarget()
   const pending = (async () => {
     const ids = await listAccountIds()
-    let preferred: { id: string; score: Buffer } | undefined
-    for (const id of ids) {
-      const score = hashSessionCandidate(sessionId, id)
-      if (!preferred || score.compare(preferred.score) > 0) {
-        preferred = { id, score }
-      }
-    }
-    return await getUsageWorker().execute(
+    const ranked = ids
+      .map((id) => ({ id, score: hashSessionCandidate(affinityKey, id) }))
+      .sort((left, right) => right.score.compare(left.score))
+      .map(({ id }) => id)
+    const { accountId, retryAt } = await getUsageWorker().execute(
       "resolveOAuthSessionAccount",
       provider,
-      request.apiKey?.id ?? "",
+      clientKeyId ?? "",
       sessionId,
-      preferred?.id,
+      ranked,
+      target,
+      Date.now(),
+      persist,
     )
+    if (retryAt !== undefined) throw quotaCooldownError(retryAt)
+    return accountId
   })()
-  if (accounts) accounts.set(provider, pending)
-  else requestAccounts.set(request, new Map([[provider, pending]]))
-  return await pending
+  if (!persist) return await pending
+  const entry: CachedRequestAccount = { targetKey, pending }
+  if (accounts) accounts.set(provider, entry)
+  else requestAccounts.set(request, new Map([[provider, entry]]))
+  try {
+    return await pending
+  } catch (error) {
+    if (requestAccounts.get(request)?.get(provider) === entry) {
+      requestAccounts.get(request)?.delete(provider)
+    }
+    throw error
+  }
 }

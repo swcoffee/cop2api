@@ -9,14 +9,14 @@ import {
 } from "bun:test"
 import { Hono } from "hono"
 
-import type { ResolvedProviderConfig } from "~/lib/config"
+import type { ResolvedProviderConfig } from "@copilot-api/runtime/config"
 import type { AnthropicMessagesPayload } from "~/lib/types/anthropic"
 import type { ChatCompletionResponse } from "~/lib/types/chat-completions"
 import type { ResponsesPayload, ResponsesResult } from "~/lib/types/responses"
 import { UpstreamStreamInactivityTimeoutError } from "~/lib/http/error"
 import type { UsageTokens } from "~/lib/token-usage"
 
-const actualConfigModule = await import("~/lib/config")
+const actualConfigModule = await import("@copilot-api/runtime/config")
 const actualTokenUsageModule = await import("~/lib/token-usage")
 
 let providerConfig: ResolvedProviderConfig | null = null
@@ -28,18 +28,16 @@ const providerTokenUsageRecorder = (usage: UsageTokens): void => {
 }
 let restoreTokenUsageRecorder = () => {}
 
-await mock.module("~/lib/config", () => ({
+await mock.module("@copilot-api/runtime/config", () => ({
   ...actualConfigModule,
   getProviderConfig: () => providerConfig,
 }))
 
-const { providerMessageRoutes } = await import(
-  "~/routes/provider/messages/route"
-)
+const { providerMessageRoutes } =
+  await import("~/routes/provider/messages/route")
 
-const { providerMessagesHandlerDependencies } = await import(
-  "~/routes/provider/messages/handler"
-)
+const { providerMessagesHandlerDependencies } =
+  await import("~/routes/provider/messages/handler")
 
 const originalFetch = globalThis.fetch
 const fetchMock = mock((_input: string | URL | Request, _init?: RequestInit) =>
@@ -988,7 +986,7 @@ describe("provider Messages per-model type override auth", () => {
             (event as { content_block?: { type?: string } }).content_block
               ?.type,
         )
-      expect(blockTypes).toEqual(expectedBlocks)
+      expect(blockTypes).toEqual([...expectedBlocks])
       expect(events.at(-1)).toEqual({ type: "message_stop" })
     },
   )

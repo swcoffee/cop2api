@@ -1,15 +1,15 @@
 import type { Context } from "hono"
 
-import type { Model } from "~/lib/types/models"
+import type { Model } from "@copilot-api/core/types/models"
 
-import { COMPACT_REQUEST } from "~/lib/http/compact"
+import { COMPACT_REQUEST } from "@copilot-api/runtime/http/compact"
 import { setPluginRequestModel } from "~/lib/http/request-events"
 import {
   getClaudeAutoModel,
   getSmallModel,
   isMessagesApiEnabled,
   resolveMappedModelTargets,
-} from "~/lib/config"
+} from "@copilot-api/runtime/config"
 import { createHandlerLogger, debugJson } from "~/lib/logger"
 import {
   fromClaudeDiscoveryModelId,
@@ -17,9 +17,10 @@ import {
 } from "~/lib/catalog/claude-models"
 import { findEndpointModel } from "~/lib/catalog/models"
 import { resolveConfiguredProviderModelAlias } from "~/lib/providers/provider-resolver"
-import { resolveCopilotRequestRuntime } from "~/lib/providers/copilot-runtime"
+import { resolveCopilotRequestRuntime } from "~/services/copilot/runtime"
+import { setRequestUpstreamQuotaTarget } from "~/lib/providers/upstream-quota-cooldown"
 import { requestContext } from "~/lib/http/request-context"
-import type { SubagentMarker } from "~/lib/http/subagent"
+import type { SubagentMarker } from "@copilot-api/runtime/http/subagent"
 import type { TokenUsageEndpoint } from "~/lib/token-usage"
 import {
   generateRequestIdFromPayload,
@@ -128,8 +129,8 @@ export async function handleCompletionPayload(
   const claudeAutoModel = getClaudeAutoModel(true)
   const shouldUseClaudeAutoModel = Boolean(
     !dispatchOptions.skipClaudeAutoModel
-      && claudeAutoModel
-      && isClaudeAutoModelRequest(anthropicPayload),
+    && claudeAutoModel
+    && isClaudeAutoModelRequest(anthropicPayload),
   )
   const isClaudeAutoModel = Boolean(
     dispatchOptions.isClaudeAutoModel || shouldUseClaudeAutoModel,
@@ -183,6 +184,7 @@ export async function handleCompletionPayload(
     )
   }
 
+  setRequestUpstreamQuotaTarget(anthropicPayload.model)
   const providerModelAlias = await resolveConfiguredProviderModelAlias(
     anthropicPayload.model,
     providerMessagesHandlerDependencies.resolveProviderConfig,

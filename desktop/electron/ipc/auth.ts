@@ -5,22 +5,24 @@ import {
   removeCopilotAccount,
   saveCopilotAccount,
   selectCopilotAccount,
-} from '../../../src/lib/auth/copilot-accounts'
-import { CodexOAuthError } from '../../../src/lib/auth/oauth/codex'
+} from '@copilot-api/runtime/auth/copilot-accounts'
+import { CodexOAuthError } from '@copilot-api/runtime/auth/oauth/codex'
+import { readProviderOAuthRevision } from '@copilot-api/runtime/auth/provider-oauth-revision'
 import {
   XaiOAuthError,
   type XaiAuthInfo,
-} from '../../../src/lib/auth/oauth/xai'
+} from '@copilot-api/runtime/auth/oauth/xai'
 import {
   getXaiAccounts,
   removeXaiAccount,
   selectXaiAccount,
-} from '../../../src/lib/auth/xai-token'
-import { loadModelsDevProviderOptions } from '../../../src/lib/catalog/models-dev-cache'
+} from '@copilot-api/runtime/auth/xai-token'
+import { loadModelsDevProviderOptions } from '@copilot-api/runtime/catalog/models-dev-cache'
+import { withConfigMutation } from '@copilot-api/runtime/config/config-mutation'
 import {
   removeConfiguredApiKey,
   upsertConfiguredApiKey,
-} from '../../../src/lib/config/config-store'
+} from '@copilot-api/runtime/config/config-store'
 import {
   clearToken,
   getCopilotAccountType,
@@ -145,9 +147,16 @@ export function registerAuthIpcHandlers({
 
   const saveCopilotCredentials = async (
     token: string,
-    input?: { alias?: string; signal?: AbortSignal },
+    input: Parameters<typeof saveCopilotAccount>[1] = {},
   ): Promise<AuthResult> => {
-    const account = await saveCopilotAccount(token, input)
+    const providerRevision =
+      input.providerRevision === undefined ?
+        readProviderOAuthRevision('github-copilot')
+      : input.providerRevision
+    const account = await saveCopilotAccount(token, {
+      ...input,
+      providerRevision,
+    })
     if (account.active) {
       await saveCredentialsAndRefresh(() => Promise.resolve())
       const settings = await readSettings()
@@ -163,6 +172,9 @@ export function registerAuthIpcHandlers({
     login: async (input, { signal, onAuth, onSaving }) => {
       if (input.alias !== undefined && typeof input.alias !== 'string')
         throw new Error('The account alias must be a string')
+      const providerRevision = await withConfigMutation(() =>
+        readProviderOAuthRevision('github-copilot'),
+      )
       const code = await getDeviceCode(signal)
       signal.throwIfAborted()
       onAuth({
@@ -172,7 +184,11 @@ export function registerAuthIpcHandlers({
       const token = await pollAccessToken(code, undefined, { signal })
       signal.throwIfAborted()
       onSaving()
-      return await saveCopilotCredentials(token, { alias: input.alias, signal })
+      return await saveCopilotCredentials(token, {
+        alias: input.alias,
+        signal,
+        providerRevision,
+      })
     },
     onAuth: (info) => sendToMainWindow('auth:copilot-code', info),
     onSaving: () => sendToMainWindow('auth:copilot-saving'),
@@ -341,12 +357,16 @@ export function registerAuthIpcHandlers({
   ipcMain.handle(
     'auth:save-managed-api-key',
     async (_event, key: GatewayApiKeyConfig) => {
-      await saveAndRefreshConfig(() => upsertConfiguredApiKey(key))
+      await saveAndRefreshConfig(() =>
+        withConfigMutation(() => upsertConfiguredApiKey(key)),
+      )
       return readManagedApiKeys()
     },
   )
   ipcMain.handle('auth:remove-managed-api-key', async (_event, id: string) => {
-    await saveAndRefreshConfig(() => removeConfiguredApiKey(id))
+    await saveAndRefreshConfig(() =>
+      withConfigMutation(() => removeConfiguredApiKey(id)),
+    )
     return readManagedApiKeys()
   })
   ipcMain.handle('auth:get-api-key-quota-usage', async () => {
@@ -362,7 +382,9 @@ export function registerAuthIpcHandlers({
   ipcMain.handle(
     'auth:save-server-keys',
     async (_event, keys: ServerKeysConfigUpdate) => {
-      await saveAndRefreshConfig(() => writeServerKeysConfig(keys))
+      await saveAndRefreshConfig(() =>
+        withConfigMutation(() => writeServerKeysConfig(keys)),
+      )
       return await readServerKeysConfig()
     },
   )

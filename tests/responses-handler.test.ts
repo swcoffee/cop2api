@@ -66,11 +66,10 @@ const createReasoningResult = (
 const getMessageBlocks = (
   payload: AnthropicMessagesPayload | undefined,
 ): Array<Record<string, unknown>> =>
-  payload?.messages.flatMap(
-    (message): Array<Record<string, unknown>> =>
-      Array.isArray(message.content) ?
-        (message.content as unknown as Array<Record<string, unknown>>)
-      : [],
+  payload?.messages.flatMap((message): Array<Record<string, unknown>> =>
+    Array.isArray(message.content) ?
+      (message.content as unknown as Array<Record<string, unknown>>)
+    : [],
   ) ?? []
 
 const getThinkingSignatures = (
@@ -94,16 +93,14 @@ const createMessagesResponse = (
     usage: { input_tokens: 8, output_tokens: 2 },
   })
 
-const { state } = await import("~/lib/state")
+const { state } = await import("@copilot-api/runtime/state")
 const { closeUsageStore } = await import("~/lib/token-usage")
 const { traceIdMiddleware } = await import("~/lib/http/trace")
 const { tokenUsageRoute } = await import("~/routes/token-usage/route")
-const { responsesHandlerDependencies } = await import(
-  "~/routes/responses/handler"
-)
-const { responsesMessagesDependencies } = await import(
-  "~/routes/responses/messages-handler"
-)
+const { responsesHandlerDependencies } =
+  await import("~/routes/responses/handler")
+const { responsesMessagesDependencies } =
+  await import("~/routes/responses/messages-handler")
 const { responsesRoutes } = await import("~/routes/responses/route")
 const { taskTitleDependencies } = await import("~/routes/responses/task-title")
 const { normalizeResponsesReasoningContext, responsesUtilsDependencies } =
@@ -1531,6 +1528,130 @@ describe("responses handler token usage", () => {
     expect(handleMessages).toHaveBeenCalledTimes(1)
   })
 
+  test("routes non-gpt models with native Responses support through the Messages adapter for OpenCode clients without Codex tool tips", async () => {
+    state.models = {
+      object: "list",
+      data: [
+        {
+          capabilities: {
+            family: "grok",
+            limits: { max_prompt_tokens: 128000 },
+            object: "model_capabilities",
+            supports: { tool_calls: true },
+            tokenizer: "o200k_base",
+            type: "chat",
+          },
+          id: "grok-code-fast-1",
+          model_picker_enabled: true,
+          name: "Grok Code Fast 1",
+          object: "model",
+          preview: false,
+          supported_endpoints: ["/responses"],
+          vendor: "xai",
+          version: "test",
+        },
+      ],
+    }
+    const handleMessages = mock(
+      (_context: Context, _payload: AnthropicMessagesPayload) =>
+        Promise.resolve(
+          Response.json({
+            content: [{ type: "text", text: "hi" }],
+            id: "msg-opencode-native",
+            model: "grok-code-fast-1",
+            role: "assistant",
+            stop_reason: "end_turn",
+            stop_sequence: null,
+            type: "message",
+            usage: { input_tokens: 4, output_tokens: 2 },
+          }),
+        ),
+    )
+    responsesMessagesDependencies.handleCompletionPayload = handleMessages
+
+    const response = await createApp().request("/v1/responses", {
+      body: JSON.stringify({
+        model: "grok-code-fast-1",
+        instructions: "Base instructions",
+        input: "hello",
+      }),
+      headers: {
+        "content-type": "application/json",
+        "user-agent": "opencode/2.0.24",
+      },
+      method: "POST",
+    })
+
+    expect(response.status).toBe(200)
+    expect(createResponses).not.toHaveBeenCalled()
+    expect(handleMessages).toHaveBeenCalledTimes(1)
+    expect(handleMessages.mock.calls[0]?.[1].system).toEqual([
+      {
+        type: "text",
+        text: "Base instructions",
+        cache_control: { type: "ephemeral" },
+      },
+    ])
+  })
+
+  test("keeps gpt-prefixed chat fallback working for OpenCode clients when Responses endpoint is unavailable", async () => {
+    state.models = {
+      object: "list",
+      data: [
+        {
+          capabilities: {
+            family: "gpt",
+            limits: { max_prompt_tokens: 128000 },
+            object: "model_capabilities",
+            supports: { tool_calls: true },
+            tokenizer: "o200k_base",
+            type: "chat",
+          },
+          id: "gpt-4.1",
+          model_picker_enabled: true,
+          name: "GPT 4.1",
+          object: "model",
+          preview: false,
+          supported_endpoints: ["/chat/completions"],
+          vendor: "openai",
+          version: "test",
+        },
+      ],
+    }
+    const handleMessages = mock(
+      (_context: Context, _payload: AnthropicMessagesPayload) =>
+        Promise.resolve(
+          Response.json({
+            content: [{ type: "text", text: "hi" }],
+            id: "msg-opencode-gpt41",
+            model: "gpt-4.1",
+            role: "assistant",
+            stop_reason: "end_turn",
+            stop_sequence: null,
+            type: "message",
+            usage: { input_tokens: 4, output_tokens: 2 },
+          }),
+        ),
+    )
+    responsesMessagesDependencies.handleCompletionPayload = handleMessages
+
+    const response = await createApp().request("/v1/responses", {
+      body: JSON.stringify({
+        model: "gpt-4.1",
+        input: "hello",
+      }),
+      headers: {
+        "content-type": "application/json",
+        "user-agent": "opencode/2.0.24",
+      },
+      method: "POST",
+    })
+
+    expect(response.status).toBe(200)
+    expect(createResponses).not.toHaveBeenCalled()
+    expect(handleMessages).toHaveBeenCalledTimes(1)
+  })
+
   test("injects tool call tips into the Messages adapter only for Codex clients", async () => {
     state.models = {
       object: "list",
@@ -1864,9 +1985,7 @@ describe("responses handler token usage", () => {
       expect(createResponses).toHaveBeenCalledTimes(1)
       expect(
         createResponses.mock.calls[0][0].reasoning as
-          | { effort?: string; summary?: string | null }
-          | null
-          | undefined,
+          { effort?: string; summary?: string | null } | null | undefined,
       ).toEqual({
         effort: expectedEffort,
         summary: "auto",

@@ -1,7 +1,7 @@
 import consola from "consola"
 import { createHash } from "node:crypto"
 
-import type { SubagentMarker } from "~/lib/http/subagent"
+import type { SubagentMarker } from "@copilot-api/runtime/http/subagent"
 import type { ResponsesStreamChunk } from "~/lib/http/responses-stream-event"
 import type {
   CreateResponsesReturn,
@@ -19,21 +19,29 @@ import {
   copilotWebSocketHeaders,
   prepareForCompact,
   prepareInteractionHeaders,
-} from "~/lib/providers/api-config"
-import { COMPACT_REQUEST, type CompactType } from "~/lib/http/compact"
+} from "@copilot-api/runtime/providers/api-config"
+import {
+  COMPACT_REQUEST,
+  type CompactType,
+} from "@copilot-api/runtime/http/compact"
 import {
   getUpstreamTransportConfig,
   isOutputEncryptedContentDisabled,
-} from "~/lib/config"
+} from "@copilot-api/runtime/config"
 import {
   logCopilotQuotaSnapshots,
   logCopilotRateLimits,
-} from "~/lib/providers/copilot-rate-limit"
+} from "@copilot-api/runtime/providers/copilot-rate-limit"
 import { HTTPError } from "~/lib/http/error"
 import { getResponsesContinuationSession } from "~/lib/responses-continuation"
 import { setPluginRequestActualModel } from "~/lib/http/request-context"
-import { state } from "~/lib/state"
-import { resolveCopilotRequestRuntime } from "~/lib/providers/copilot-runtime"
+import { state } from "@copilot-api/runtime/state"
+import {
+  getCopilotQuotaCredential,
+  observeCopilotHttpQuota,
+  resolveCopilotRequestRuntime,
+} from "~/services/copilot/runtime"
+import { observeResponsesQuota } from "~/lib/providers/upstream-quota-cooldown"
 import {
   createWebSocketUrl,
   ResponsesWebSocketMessageTooLargeError,
@@ -156,7 +164,8 @@ export const createResponses = async (
           )
       : undefined,
     )
-    return stream
+    const credential = await getCopilotQuotaCredential(payload.model)
+    return credential ? observeResponsesQuota(stream, credential) : stream
   }
 
   return await createHttpResponses(
@@ -202,12 +211,17 @@ const createHttpResponses = async (
     clientSignal,
   )
   if (!response.ok) {
+    await observeCopilotHttpQuota(response, payload.model)
     consola.error("Failed to create responses", response)
     throw new HTTPError("Failed to create responses", response)
   }
 
   if (payload.stream) {
-    return createResponsesSafeStream(createResponsesHttpEventStream(response))
+    const source = createResponsesHttpEventStream(response)
+    const credential = await getCopilotQuotaCredential(payload.model)
+    return createResponsesSafeStream(
+      credential ? observeResponsesQuota(source, credential) : source,
+    )
   }
 
   return (await response.json()) as ResponsesResult
@@ -264,6 +278,7 @@ const streamOversizedCompactionOverHttp = async function* (
     return
   }
 
+  await observeCopilotHttpQuota(response, payload.model)
   const text = (await response.text()).trim()
   let error: { code?: unknown; message?: unknown } | undefined
   try {

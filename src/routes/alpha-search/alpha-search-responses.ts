@@ -6,7 +6,7 @@ import {
   resolveMappedModel,
   resolveProviderConfigForModel,
   type ResolvedProviderConfig,
-} from "~/lib/config"
+} from "@copilot-api/runtime/config"
 import { HTTPError } from "~/lib/http/error"
 import { debugJson, createHandlerLogger } from "~/lib/logger"
 import { findEndpointModel } from "~/lib/catalog/models"
@@ -18,6 +18,7 @@ import {
   type UsageTokens,
 } from "~/lib/token-usage"
 import { resolveProviderConfig } from "~/lib/providers/provider-resolver"
+import { setRequestUpstreamQuotaTarget } from "~/lib/providers/upstream-quota-cooldown"
 import { generateRequestIdFromPayload, getUUID } from "~/lib/utils"
 import {
   alphaSearchRequestSchema,
@@ -33,7 +34,7 @@ import {
 } from "~/routes/messages/web-search/backend"
 import type { ResponsesPayload, ResponsesResult } from "~/lib/types/responses"
 import { createResponses as createCopilotResponses } from "~/services/copilot/create-responses"
-import { resolveCopilotRequestRuntime } from "~/lib/providers/copilot-runtime"
+import { resolveCopilotRequestRuntime } from "~/services/copilot/runtime"
 import { forwardProviderResponses } from "~/services/providers/provider-proxy"
 
 const logger = createHandlerLogger("alpha-search-responses-handler")
@@ -624,6 +625,7 @@ async function resolveRemoteModel(
     provider ?
       request.model
     : alphaSearchResponsesDependencies.resolveMappedModel(request.model)
+  setRequestUpstreamQuotaTarget(model)
   if (provider) {
     const providerConfig =
       await alphaSearchResponsesDependencies.resolveProviderConfig(provider)

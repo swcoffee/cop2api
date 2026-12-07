@@ -1,8 +1,7 @@
-import type { Model, ModelsResponse } from "~/lib/types/models"
+import type { Model, ModelsResponse } from "@copilot-api/core/types/models"
 import { CODEX_API_BASE_URL } from "~/services/codex/constants"
 import {
   buildCodexRequestHeaders,
-  getCodexRequestAuth,
   type CodexAuthContext,
 } from "~/services/codex/create-responses"
 
@@ -120,10 +119,7 @@ export async function forwardCodexModels(
   requestHeaders: Headers,
   auth?: CodexAuthContext,
 ): Promise<Response> {
-  const headers = buildCodexRequestHeaders(
-    requestHeaders,
-    auth ?? (await getCodexRequestAuth()),
-  )
+  const headers = buildCodexRequestHeaders(requestHeaders, auth)
   if (!headers.has("accept")) {
     headers.set("accept", "application/json")
   }

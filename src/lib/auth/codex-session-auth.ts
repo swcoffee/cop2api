@@ -2,35 +2,40 @@ import {
   readCodexCredentialStore,
   readCodexCredentials,
   withCredentialFileLock,
-} from "~/lib/auth/credential-store"
+} from "@copilot-api/runtime/auth/credential-store"
 import {
   isCodexCredentialsExpired,
   type CodexCredentials,
-} from "~/lib/auth/oauth/codex"
-import { refreshCodexCredentialsOnce } from "~/lib/auth/token"
+} from "@copilot-api/runtime/auth/oauth/codex"
+import { refreshCodexCredentialsOnce } from "@copilot-api/runtime/auth/token"
 import {
   requestContext,
   type RequestContext,
-} from "~/lib/http/request-context-store"
-import { PATHS } from "~/lib/storage/paths"
+} from "@copilot-api/runtime/http/request-context-store"
+import { PATHS } from "@copilot-api/runtime/storage/paths"
 
 import {
+  getOAuthRequestCacheKey,
   resolveOAuthSessionAccount,
   unavailableOAuthSessionAccount,
 } from "./oauth-session-account"
 
 const requestCredentials = new WeakMap<
   RequestContext,
-  Promise<CodexCredentials | undefined>
+  {
+    targetKey: string | undefined
+    pending: Promise<CodexCredentials | undefined>
+  }
 >()
 
-export function getCodexSessionAccount() {
+export function getCodexSessionAccount(options?: { persist?: boolean }) {
   return resolveOAuthSessionAccount(
     "codex",
     async () =>
       (await readCodexCredentialStore())?.accounts.map(
         ({ accountId }) => accountId,
       ) ?? [],
+    options,
   )
 }
 
@@ -39,8 +44,9 @@ export async function getCodexSessionCredentials(): Promise<
 > {
   const request = requestContext.getStore()
   if (!request) return
+  const targetKey = getOAuthRequestCacheKey()
   const cached = requestCredentials.get(request)
-  if (cached) return await cached
+  if (cached && cached.targetKey === targetKey) return await cached.pending
 
   const pending = (async () => {
     const accountId = await getCodexSessionAccount()
@@ -60,6 +66,14 @@ export async function getCodexSessionCredentials(): Promise<
       },
     )
   })()
-  requestCredentials.set(request, pending)
-  return await pending
+  const entry = { targetKey, pending }
+  requestCredentials.set(request, entry)
+  try {
+    return await pending
+  } catch (error) {
+    if (requestCredentials.get(request) === entry) {
+      requestCredentials.delete(request)
+    }
+    throw error
+  }
 }

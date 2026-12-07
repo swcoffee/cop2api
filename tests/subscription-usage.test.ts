@@ -9,9 +9,9 @@ import {
 
 import * as providerResolver from "~/lib/providers/provider-resolver"
 import * as grokBuild from "~/lib/providers/grok-build"
-import * as xaiToken from "~/lib/auth/xai-token"
-import * as githubProvider from "~/lib/providers/github-copilot-provider"
-import { state } from "~/lib/state"
+import * as xaiToken from "@copilot-api/runtime/auth/xai-token"
+import * as githubProvider from "@copilot-api/runtime/providers/github-copilot-provider"
+import { state } from "@copilot-api/runtime/state"
 import * as subscriptionUsage from "~/services/subscription-usage"
 import {
   getCodexSubscriptionPlanType,
@@ -21,7 +21,7 @@ import {
   normalizeCopilotUsage,
   normalizeOpencodeGoUsage,
 } from "~/services/subscription-usage"
-import * as copilotUsage from "~/services/github/get-copilot-usage"
+import * as copilotUsage from "@copilot-api/runtime/auth/github/get-copilot-usage"
 import { usageRoute } from "~/routes/usage/route"
 
 const initialState = { ...state }
@@ -744,10 +744,22 @@ describe("subscription usage HTTP routes", () => {
     const failed = await usageRoute.request("/codex")
     expect(failed.status).toBe(502)
     expect(await failed.text()).not.toContain("private-upstream-body")
-    track(spyOn(copilotUsage, "getCopilotUsage")).mockResolvedValue({
+    const copilotSpy = track(spyOn(copilotUsage, "getCopilotUsage"))
+    copilotSpy.mockResolvedValue({
       copilot_plan: "individual",
     } as Awaited<ReturnType<typeof copilotUsage.getCopilotUsage>>)
     const copilot = await usageRoute.request("/")
+    expect(copilot.status).toBe(200)
+    expect(copilot.headers.get("cache-control")).toBe("no-store")
     expect(await copilot.json()).toEqual({ copilot_plan: "individual" })
+    expect(copilotSpy.mock.calls.at(-1)?.[1]).toBeInstanceOf(AbortSignal)
+
+    copilotSpy.mockRejectedValue(new Error("github-503"))
+    const copilotFailed = await usageRoute.request("/")
+    expect(copilotFailed.status).toBe(502)
+    expect(copilotFailed.headers.get("cache-control")).toBe("no-store")
+    expect(await copilotFailed.json()).toEqual({
+      error: "Failed to fetch Copilot usage",
+    })
   })
 })
