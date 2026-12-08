@@ -1,6 +1,7 @@
 import type { ConfigEditorReply } from '@copilot-api/core/config-editor-errors'
 import type {
   AdminAuthMode,
+  AdminDiagnosticsResponse,
   AdminStatusResponse,
   AppConfigDocument,
   AppConfigSaveResult,
@@ -14,17 +15,25 @@ import type {
   CopilotLoginInput,
   CustomProviderAuthType,
   DeviceCodeInfo,
+  GatewayHealthResponse,
+  GatewayHealthStatus,
   ModelMappingsConfig,
   ModelsDevProviderOption,
   OAuthLoginProvider,
   OAuthLoginSessionSnapshot,
   ProviderAuthInput,
   ProviderAuthTypeInput,
+  ProviderDiagnosticStatus,
+  ProviderHealthSummary,
   QuickProviderName,
+  ResponsesWebSocketPoolDiagnostics,
   ServerAuthInfo,
   ServerKeysConfig,
   ServerKeysConfigUpdate,
   ServerLogRecord,
+  UpstreamCooldownEntry,
+  UpstreamCooldownReason,
+  UsageStoreHealthStatus,
   XaiLoginInput,
 } from '@copilot-api/core/types/admin'
 import type {
@@ -40,9 +49,16 @@ import type {
   XaiAuthInfo,
 } from '@copilot-api/core/types/oauth'
 import type {
+  ModelsDevPricingTemplateModel,
+  ModelsDevPricingTemplateProvider,
+  ModelsDevPricingTemplatesResponse,
   ProviderManagementConfig,
   ProviderManagementUpdate,
   ProviderModelOptions,
+  ProviderModelPricingEntry,
+  ProviderPricingInfo,
+  ProviderPricingSnapshot,
+  ProviderPricingSource,
 } from '@copilot-api/core/types/provider-management'
 import type {
   SubscriptionProvider,
@@ -73,6 +89,7 @@ import type {
 } from './media'
 
 export type {
+  AdminDiagnosticsResponse,
   AdminStatusResponse,
   ApiKeyQuotaUsage,
   AppConfigDocument,
@@ -87,17 +104,29 @@ export type {
   CopilotLoginInput,
   DeviceCodeInfo,
   GatewayApiKeyConfig,
+  GatewayHealthResponse,
+  GatewayHealthStatus,
   ModelMappingsConfig,
+  ModelsDevPricingTemplateModel,
+  ModelsDevPricingTemplateProvider,
+  ModelsDevPricingTemplatesResponse,
   ModelsDevProviderOption,
   OAuthLoginProvider,
   OAuthLoginSessionSnapshot,
   ProviderAuthInput,
   ProviderAuthTypeInput,
+  ProviderDiagnosticStatus,
+  ProviderHealthSummary,
   ProviderManagementConfig,
   ProviderManagementUpdate,
   ProviderModelOptions,
+  ProviderModelPricingEntry,
+  ProviderPricingInfo,
+  ProviderPricingSnapshot,
+  ProviderPricingSource,
   ProviderType,
   QuickProviderName,
+  ResponsesWebSocketPoolDiagnostics,
   ServerAuthInfo,
   ServerKeysConfig,
   ServerKeysConfigUpdate,
@@ -108,6 +137,9 @@ export type {
   TokenUsageEventCost,
   TokenUsagePeriod,
   TokenUsageUpstreamCredential,
+  UpstreamCooldownEntry,
+  UpstreamCooldownReason,
+  UsageStoreHealthStatus,
   XaiAuthInfo,
   XaiLoginInput,
 }
@@ -373,6 +405,7 @@ declare global {
         provider: SubscriptionProvider,
       ) => Promise<SubscriptionUsage | null>
       fetchModels: () => Promise<unknown>
+      fetchDiagnostics?: () => Promise<AdminDiagnosticsResponse | null>
       getClientIntegrations: (
         agent?: ClientAgent,
       ) => Promise<ClientIntegrationReply<ClientIntegrationsState>>
@@ -402,6 +435,12 @@ declare global {
       cancelMediaRequest: (id: string) => Promise<void>
       saveMedia: (input: SaveMediaInput) => Promise<boolean>
       getProviderModelOptions: () => Promise<ProviderModelOptions>
+      getProviderPricing: (
+        provider?: string,
+      ) => Promise<ProviderPricingSnapshot>
+      getModelsDevPricingTemplates: (
+        providerId?: string,
+      ) => Promise<ModelsDevPricingTemplatesResponse>
       fetchTokenUsage: (
         period: TokenUsagePeriod,
         apiKeyId?: string,
