@@ -5,6 +5,7 @@ import {
 } from "@copilot-api/runtime/providers/github-copilot-provider"
 
 import { EventBus } from "../plugins/event-bus"
+import { getExchangeRates } from "@copilot-api/runtime/config"
 import type { GatewayApiKeyConfig } from "@copilot-api/runtime/config/api-key-config"
 import { toUsdCostNanos } from "@copilot-api/core/currency"
 import {
@@ -165,10 +166,13 @@ function toPersistedEvent(
     api_key_id: apiKey?.id ?? null,
     api_key_name: apiKey?.name ?? null,
     api_key_cost_nanos:
-      cost ? toUsdCostNanos(cost.currency, cost.total_cost_nanos) : null,
+      cost ?
+        toUsdCostNanos(cost.currency, cost.total_cost_nanos, getExchangeRates())
+      : null,
     request_id: timing?.id ?? null,
     first_token_ms: timing?.firstTokenMs ?? null,
     duration_ms: timing?.durationMs ?? null,
+    safeguard_duration_ms: timing?.safeguardDurationMs ?? null,
     request_outcome: timing?.outcome ?? null,
     cache_creation_input_tokens: normalizeToken(
       input.cache_creation_input_tokens,

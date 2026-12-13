@@ -683,7 +683,18 @@ describe('dashboard overview', () => {
       costs: [
         { currency: 'EUR', amount: 2.5, total_cost_nanos: 2_500_000_000 },
       ],
-      expected: [{ label: 'Cost (EUR)', value: 'EUR 2.500000' }],
+      expected: [{ label: 'Cost (EUR)', value: '€2.500000' }],
+    },
+    {
+      name: 'JPY and custom currency',
+      costs: [
+        { currency: 'JPY', amount: 300, total_cost_nanos: 300_000_000_000 },
+        { currency: 'GBP', amount: 1.5, total_cost_nanos: 1_500_000_000 },
+      ],
+      expected: [
+        { label: 'Cost (JPY)', value: 'JP¥300.000000' },
+        { label: 'Cost (GBP)', value: 'GBP 1.500000' },
+      ],
     },
     {
       name: 'no recorded costs',
@@ -720,6 +731,37 @@ describe('dashboard overview', () => {
 })
 
 describe('usage timing display', () => {
+  test.each([
+    [
+      'en',
+      'light',
+      'Token usage',
+      'Main request 5.00 s\nSafeguard review 3.00 s\nTotal 8.00 s',
+    ],
+    [
+      'zh',
+      'dark',
+      'Token 使用',
+      '主请求耗时 5.00 s\nSafeguard 审核耗时 3.00 s\n总耗时 8.00 s',
+    ],
+  ])('splits safeguard wait in %s (%s)', async (lang, theme, label, title) => {
+    window.localStorage.setItem('copilot-api-lang-pref', lang)
+    document.documentElement.classList.toggle('dark', theme === 'dark')
+    const events = createEventsPage(1)
+    events.items[0].duration_ms = 8000
+    events.items[0].safeguard_duration_ms = 3000
+    window.electronAPI.fetchTokenUsageEvents = mock(() =>
+      Promise.resolve(events),
+    )
+    await render()
+    await clickButton(label)
+    const trace = container.querySelector('td[title="trace-0"]')!
+    const cell = trace.closest('tr')!.querySelectorAll('td')[9]
+    expect(cell.textContent).toBe('5.00 s🛡 +3.00 s')
+    expect(cell.title).toBe(title)
+    expect(cell.querySelector('div')?.className).toContain('text-ink-faint')
+  })
+
   test('shows model timing before Total Tokens and only duration in request events', async () => {
     fetchUsageSummary.mockResolvedValue({
       ...summary,
