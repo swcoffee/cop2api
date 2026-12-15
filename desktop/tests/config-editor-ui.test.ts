@@ -11,7 +11,7 @@ import type {
   AppConfigUpdate,
   ProviderManagementConfig,
   ProviderModelOptions,
-} from '../src/types/ipc'
+} from '../shared/types/ipc'
 import {
   defaultConfig,
   type AppConfig,
@@ -202,17 +202,19 @@ describe('Desktop config editor', () => {
     })
   }
 
-  for (const { language, section, label, saveLabel } of [
+  for (const { language, section, label, responsesUploadLabel, saveLabel } of [
     {
       language: 'en',
       section: 'Request settings',
       label: 'Upload Copilot chat images',
+      responsesUploadLabel: 'Upload Copilot Responses images',
       saveLabel: 'Save configuration',
     },
     {
       language: 'zh',
       section: '请求设置',
       label: 'Copilot 图片附件上传',
+      responsesUploadLabel: 'Copilot Responses 图片附件上传',
       saveLabel: '保存配置',
     },
   ]) {
@@ -240,21 +242,25 @@ describe('Desktop config editor', () => {
       await render()
       await click(section)
       expect(container.textContent).toContain(label)
+      expect(container.textContent).toContain(responsesUploadLabel)
       expect(field('useCopilotChatImageUploads').checked).toBe(false)
+      expect(field('useCopilotResponsesImageUploads').checked).toBe(false)
 
       await act(async () => field('useCopilotChatImageUploads').click())
+      await act(async () => field('useCopilotResponsesImageUploads').click())
       await click(saveLabel)
-      expect(JSON.parse(save.mock.calls[0][0].content)).toHaveProperty(
-        'useCopilotChatImageUploads',
-        true,
-      )
+      expect(JSON.parse(save.mock.calls[0][0].content)).toMatchObject({
+        useCopilotChatImageUploads: true,
+        useCopilotResponsesImageUploads: true,
+      })
 
       await act(async () => field('useCopilotChatImageUploads').click())
+      await act(async () => field('useCopilotResponsesImageUploads').click())
       await click(saveLabel)
-      expect(JSON.parse(save.mock.calls[1][0].content)).toHaveProperty(
-        'useCopilotChatImageUploads',
-        false,
-      )
+      expect(JSON.parse(save.mock.calls[1][0].content)).toMatchObject({
+        useCopilotChatImageUploads: false,
+        useCopilotResponsesImageUploads: false,
+      })
     })
   }
 
@@ -868,9 +874,15 @@ describe('Desktop config editor', () => {
     expect(container.querySelector('#config-imageEditModel')).toBeNull()
     expect(button('Save configuration').disabled).toBe(false)
     await click('Upstream transport')
+    expect(field('codexCatalogTimeoutMs').value).toBe('4000')
+    await change(field('codexCatalogTimeoutMs'), '0')
+    expect(button('Save configuration').disabled).toBe(true)
+    await change(field('codexCatalogTimeoutMs'), '4500')
+    expect(button('Save configuration').disabled).toBe(false)
     await change(field('headersTimeoutMs'), '0')
     expect(button('Save configuration').disabled).toBe(true)
     await click('Reset group to defaults')
+    expect(field('codexCatalogTimeoutMs').value).toBe('4000')
     expect(field('headersTimeoutMs').value).toBe('300000')
   })
 

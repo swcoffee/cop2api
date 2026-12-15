@@ -353,6 +353,55 @@ const zh: Locale = {
     tabModels: '模型与策略',
     tabPricing: '价格管理',
   },
+  customModel: {
+    tab: '自定义模型',
+    edit: '编辑自定义模型',
+    editHint:
+      '留空可恢复该字段的默认值。如需删除全部本地设置和价格，请使用移除功能。',
+    removeToClear: '如要清空所有模型设置，请使用移除功能。',
+    saveRemovalFirst: '请先保存移除操作，再重新添加此 ID。',
+    remove: '移除',
+    empty: '尚无本地模型设置。仅覆盖价格的模型显示在定价页。',
+    listed: 'models.dev 已收录',
+    missing: '仅本地',
+    unknown: '目录暂不可用',
+    newDraft: '新增草稿',
+    removeBody:
+      '保存后将删除此模型的全部本地配置和自定义价格，不影响上游模型。',
+    listedHint:
+      'models.dev 已收录此 ID。移除后将恢复目录默认值，并保留现有勾选状态。',
+    missingHint: '当前目录未收录此 ID。保留勾选时，编程助手仍可能展示该模型。',
+    unknownHint: '暂时无法确认目录是否收录此模型。默认保留当前勾选状态。',
+    deselect: '同时从指定模型中取消勾选此 ID',
+    discardBody: '放弃此新增模型及其价格草稿？已保存的配置不会改变。',
+    tabHint: '只展示本地配置的模型。点击顶部保存后更改才会生效。',
+    add: '添加自定义模型',
+    apply: '添加到草稿',
+    basic: '基础',
+    advanced: '高级',
+    contextWindow: '上下文窗口',
+    maxOutputTokens: '最大输出 Token 数',
+    inputModalities: '输入类型',
+    reasoningEfforts: '推理强度',
+    type: '协议',
+    defaultReasoningEffort: '默认推理强度',
+    reasoningField: '推理字段',
+    temperature: '温度',
+    topP: 'Top P',
+    topK: 'Top K',
+    contextCache: '上下文缓存',
+    supportPdf: 'PDF 支持',
+    toolContentSupportType: '工具内容类型',
+    extraBody: '额外请求参数 (JSON)',
+    bodyHint: '不显示原有参数。仅替换同名的顶层字段。',
+    inherit: '继承',
+    hint: '填写不带提供商前缀的上游模型 ID。只覆盖已填写的字段，不改变编程助手中的可见性。',
+    invalidId: '请填写有效的模型 ID，不带提供商前缀。',
+    invalidBody: '额外请求参数必须是 JSON 对象。',
+    invalidFields: '请检查模型参数，Token 限制必须是正整数。',
+    missingFields: '请至少填写一项基础或高级模型参数。',
+    invalidEffort: '默认推理强度必须在已选的推理强度中。',
+  },
   providerPricing: {
     loading: '正在加载价格配置…',
     loadError: '加载 Provider 价格失败。',
@@ -892,7 +941,12 @@ const zh: Locale = {
       useCopilotChatImageUploads: {
         label: 'Copilot 图片附件上传',
         description:
-          '不论请求大小，受支持的 Copilot Chat Completions 请求都会尝试将最后一条用户消息中的 Base64 图片上传到 GitHub，并以附件链接发送。',
+          '受支持的 Copilot Chat Completions 请求都会尝试将最后一条用户消息中的 Base64 图片上传到 GitHub，并以附件链接发送。',
+      },
+      useCopilotResponsesImageUploads: {
+        label: 'Copilot Responses 图片附件上传',
+        description:
+          '受支持的 Copilot Responses 请求会尝试将消息和工具输出中的 Base64 图片上传到 GitHub，并复用附件链接发送。',
       },
       responsesImageSoftLimit: {
         label: 'Copilot Responses 图片数量阈值',
@@ -968,6 +1022,11 @@ const zh: Locale = {
         label: 'Messages 网页搜索模型',
         description: '供只包含服务端 web_search 工具的请求使用；空字符串禁用。',
       },
+      codexCatalogTimeoutMs: {
+        label: 'Codex 模型目录超时',
+        description:
+          '网关获取上游模型目录的最长等待时间。建议低于 5000 毫秒，给 Codex 客户端留出接收结果的时间。',
+      },
       headersTimeoutMs: {
         label: '等待响应头超时',
         description: '从连接建立到收到响应头的上限，单位毫秒。',
@@ -991,6 +1050,10 @@ const zh: Locale = {
       websocketMaxBufferedMessages: {
         label: 'WebSocket 缓冲消息数',
         description: '与字节数限制同时生效。',
+      },
+      zstdMaxOutputBytes: {
+        label: 'Zstd 解压大小上限',
+        description: 'zstd 压缩 /responses 请求解压后的最大字节数。',
       },
     },
   },

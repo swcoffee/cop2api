@@ -27,9 +27,6 @@ jobs:
       - name: Install workspace dependencies
         run: bun install --frozen-lockfile
 
-      - name: Build server
-        run: bun run build:desktop
-
       - name: Typecheck desktop
         working-directory: desktop
         run: bun run typecheck
@@ -56,6 +53,7 @@ jobs:
             desktop/release/*.dmg.blockmap
             desktop/release/latest-mac.yml
           if-no-files-found: error
+          retention-days: 1
 
   # ─── Windows ─────────────────────────────────────────────────────────────
   build-win:
@@ -74,9 +72,6 @@ jobs:
 
       - name: Install workspace dependencies
         run: bun install --frozen-lockfile
-
-      - name: Build server
-        run: bun run build:desktop
 
       - name: Typecheck desktop
         working-directory: desktop
@@ -104,6 +99,7 @@ jobs:
             desktop/release/*.blockmap
             desktop/release/latest.yml
           if-no-files-found: error
+          retention-days: 1
 
   # ─── Linux (x64) ────────────────────────────────────────────────────────
   build-linux-x64:
@@ -122,9 +118,6 @@ jobs:
 
       - name: Install workspace dependencies
         run: bun install --frozen-lockfile
-
-      - name: Build server
-        run: bun run build:desktop
 
       - name: Typecheck desktop
         working-directory: desktop
@@ -145,6 +138,7 @@ jobs:
             desktop/release/*.AppImage
             desktop/release/latest-linux.yml
           if-no-files-found: error
+          retention-days: 1
 
   # ─── Upload all artifacts to the GitHub Release ──────────────────────────
   release-upload:
