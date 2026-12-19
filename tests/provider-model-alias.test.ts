@@ -17,7 +17,7 @@ import type {
 
 import { installModelsDevCatalog } from "@copilot-api/runtime/catalog/models-dev-cache"
 import { createFallbackModel } from "~/lib/catalog/provider-model"
-import { RICH_TOOL_RESULT_MOVED_TEXT } from "~/routes/messages/completions-translation"
+import { RICH_TOOL_RESULT_MOVED_TEXT } from "~/protocols/messages-chat/translation"
 
 import { modelsDevCatalogFixture } from "@copilot-api/runtime/testing/models-dev-catalog"
 
@@ -746,10 +746,7 @@ describe("provider/model aliases on top-level messages routes", () => {
     })
     expect(getTokenCount).toHaveBeenCalledTimes(1)
 
-    const [openAIPayload, selectedModel] = getTokenCount.mock.calls[0] as [
-      TokenCountPayload,
-      TokenCountModel,
-    ]
+    const [openAIPayload, selectedModel] = getTokenCount.mock.calls[0]
     expect(openAIPayload.model).toBe("qwen-plus")
     expect(selectedModel.id).toBe("qwen-plus")
     expect(selectedModel.capabilities.tokenizer).toBe("o200k_base")
@@ -779,10 +776,7 @@ describe("provider/model aliases on top-level messages routes", () => {
     })
     expect(getTokenCount).toHaveBeenCalledTimes(1)
 
-    const [openAIPayload, selectedModel] = getTokenCount.mock.calls[0] as [
-      TokenCountPayload,
-      TokenCountModel,
-    ]
+    const [openAIPayload, selectedModel] = getTokenCount.mock.calls[0]
     expect(openAIPayload.model).toBe("qwen-plus")
     expect(selectedModel.id).toBe("qwen-plus")
     expect(selectedModel.capabilities.tokenizer).toBe("o200k_base")
