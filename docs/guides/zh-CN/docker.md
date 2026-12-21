@@ -63,3 +63,13 @@ COPILOT_API_OAUTH_APP=opencode
 ```
 
 Token 和代理变量也可以在同一文件中覆盖。代理地址必须能从容器内部访问。容器内部端口保持 `4141`，以便健康检查正常工作。
+
+### 多个网关共用一个 HTTPS 入口
+
+两个网关的初始化、SQLite 迁移和验收顺序见[部署两个网关节点](multi-instance.md)。
+
+可选的 [NGINX 开源版配置示例](../../examples/nginx-client-affinity.conf)是一份完整的 `nginx.conf`，适合同一台机器上的两个网关进程。它只监听本机 4141，转发到本机 4142 和 4143；节点列表稳定时，同一个 Client API Key 会落到同一台网关。在 Linux/WSL 上用 Docker host 网络时，挂载到 `/etc/nginx/nginx.conf`，先执行 `nginx -t` 再启动或重载。跨机器部署时，把后端改为各自的内网地址和端口。此入口也代理控制台和管理 API，不能直接对公网开放。公网推理请使用仅放行推理路由的独立 HTTPS 入口，不要暴露后端网关、PostgreSQL 或 Redis 的端口。
+
+- 每台网关配置相同的有效 Client API Key（见[共享配置](postgres-config.md)）。NGINX 拒绝未带 Key 的请求，**Key 是否有效仍由网关逐次校验**。示例只接受请求头中的单个无空白 Key，优先级为 `x-api-key`、`x-goog-api-key`、`Authorization: Bearer`。不要把密钥放在 URL 里，也不要记录认证头或参与哈希的原始 Key。
+- 仅转发示例列出的推理和模型目录接口，不开放 Console、管理 API、健康检查或带 provider 前缀的路径。客户端需要其他接口时逐条添加。已关闭 SSE 响应缓冲；转发 Upgrade 不会让原本不支持 WebSocket 的网关获得该能力。32 MiB 是代理对 HTTP 请求体的限制，不会提高上游或 WebSocket 的限制。
+- 这里选的是**网关节点，不是 OAuth 账号**。一个高流量 Key 仍会集中在一台。节点变动或故障后，Key 可能被分配到其他节点。NGINX 不会迁移已建立的 WebSocket、接管另一台的上游连接池，或自动重发失败的生成请求。客户端需要重新连接；续接状态丢失时，从客户端保留的上下文重新发起请求。各 OAuth provider 应分别验证凭据共享和刷新后再接流量，不要让多个节点共用可写的凭据目录。

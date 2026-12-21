@@ -1,3 +1,7 @@
+import {
+  currentSharedSnapshot,
+  usesSharedConfig,
+} from "./shared-config-context"
 import { createHash } from "node:crypto"
 import fs from "node:fs"
 import { z } from "zod"
@@ -15,7 +19,11 @@ import type {
   AppConfigSaveResult,
   AppConfigUpdate,
 } from "@copilot-api/core/types/admin"
-import { defaultConfig, writeConfigToDisk } from "./config-store"
+import {
+  defaultConfig,
+  getConfigSourceName,
+  writeConfigToDisk,
+} from "./config-store"
 
 export type { AppConfigDocument, AppConfigSaveResult, AppConfigUpdate }
 
@@ -27,7 +35,20 @@ const updateSchema = z
   })
   .strict()
 
+export function getEditorDefaults() {
+  return {
+    ...defaultConfig,
+    claudeTokenMultiplier: 1.15,
+    exchangeRates: { ...DEFAULT_EXCHANGE_RATES },
+  }
+}
+
 function readSource(): { raw: string; exists: boolean } {
+  if (usesSharedConfig())
+    throw new ConfigEditorError(
+      "sharedConsoleRequired",
+      "Raw config editor is unavailable with PostgreSQL. Use the gateway Web Console for visual settings.",
+    )
   try {
     return { raw: fs.readFileSync(PATHS.CONFIG_PATH, "utf8"), exists: true }
   } catch (error) {
@@ -40,7 +61,11 @@ function readSource(): { raw: string; exists: boolean } {
 
 export function createConfigRevision(content: string, exists = true): string {
   return createHash("sha256")
-    .update(PATHS.CONFIG_PATH)
+    .update(
+      usesSharedConfig() ?
+        `${getConfigSourceName()}:${currentSharedSnapshot().revision}`
+      : PATHS.CONFIG_PATH,
+    )
     .update(exists ? "\0file\0" : "\0missing\0")
     .update(content)
     .digest("hex")
@@ -53,11 +78,7 @@ export function readAppConfigDocument(): AppConfigDocument {
     content: raw.trim() ? raw : "{}\n",
     revision: createConfigRevision(raw, exists),
     // This getter fallback is not part of defaultConfig's persisted defaults.
-    defaultContent: JSON.stringify({
-      ...defaultConfig,
-      claudeTokenMultiplier: 1.15,
-      exchangeRates: { ...DEFAULT_EXCHANGE_RATES },
-    }),
+    defaultContent: JSON.stringify(getEditorDefaults()),
   }
 }
 

@@ -18,7 +18,11 @@ import {
 import { createHandlerLogger } from "~/lib/logger"
 import { stripInternalRequestHeaders } from "~/lib/http/internal-headers"
 import { resolveProviderConfig } from "~/lib/providers/provider-resolver"
-import { requireCodexAuthContext } from "~/services/codex/create-responses"
+import { usesSharedOAuth } from "@copilot-api/runtime/auth/shared-oauth"
+import {
+  requireCodexAuthContext,
+  type CodexAuthContext,
+} from "~/services/codex/create-responses"
 import { getSyntheticCodexModels } from "~/routes/models/codex-model-candidates"
 import type {
   CodexModel,
@@ -116,9 +120,11 @@ export async function handleCodexModelsProxy(
     )
   }
 
-  const upstream = await loadCodexCatalog(c, {
-    catalog: { models: FALLBACK_CODEX_MODELS },
-  })
+  const upstream = await loadCodexCatalog(
+    c,
+    codexCatalogAuth(codexProviderConfig),
+    { catalog: { models: FALLBACK_CODEX_MODELS } },
+  )
   if (upstream instanceof Response) return createProviderProxyResponse(upstream)
   if (!upstream) {
     return c.json(
@@ -178,9 +184,8 @@ export async function handleMergedCodexModels(
   ])
   const upstreamCatalog = upstreamCatalogResult?.catalog
   const codexConfig = getRawProviderConfig("codex")
-  const upstreamModels = (
-    upstreamCatalog?.models ?? FALLBACK_CODEX_MODELS
-  ).filter(
+  const catalogModels = upstreamCatalog?.models ?? FALLBACK_CODEX_MODELS
+  const upstreamModels = catalogModels.filter(
     (model) =>
       // A bundled Codex entry is not evidence of Copilot availability.
       (upstreamCatalog !== undefined
@@ -276,7 +281,11 @@ export async function handleMergedCodexModels(
       if (candidate.catalogMatchRequired) return []
 
       return [
-        createSyntheticCodexModel(candidate, template, priorityBase + index),
+        addCopilotPersistentMode(
+          createSyntheticCodexModel(candidate, template, priorityBase + index),
+          candidate,
+          catalogModels,
+        ),
       ]
     })
 
@@ -399,6 +408,44 @@ function createCatalogAlias(
   }
 }
 
+// Codex sends its Persistent level as the "disabled" reasoning effort. GitHub
+// Copilot accepts that effort without advertising it, so a Copilot model keeps
+// Persistent when the model's own Codex catalog entry offers it, even if that
+// entry is not listed.
+function addCopilotPersistentMode(
+  model: CodexModel,
+  candidate: SyntheticCodexModelCandidate,
+  catalogModels: Array<CodexModel>,
+): CodexModel {
+  if (candidate.providerName || candidate.reasoningEfforts.length === 0) {
+    return model
+  }
+  const catalogModel =
+    catalogModels.find((entry) => entry.slug === candidate.catalogSlug)
+    ?? FALLBACK_CODEX_MODELS.find(
+      (entry) => entry.slug === candidate.catalogSlug,
+    )
+  const persistentLevel = catalogModel?.supported_reasoning_levels.find(
+    (level) => level.effort === "persistent",
+  )
+  if (!catalogModel || !persistentLevel) return model
+
+  return {
+    ...model,
+    supported_reasoning_levels: [
+      ...model.supported_reasoning_levels,
+      persistentLevel,
+    ],
+    model_messages: {
+      ...model.model_messages,
+      persistent_instructions:
+        catalogModel.model_messages?.persistent_instructions,
+      persistent_turn_budget:
+        catalogModel.model_messages?.persistent_turn_budget,
+    },
+  }
+}
+
 export function createSyntheticCodexModel(
   candidate: SyntheticCodexModelCandidate,
   template: CodexModel,
@@ -481,11 +528,21 @@ function isCodexCatalogTimeout(error: unknown): boolean {
   )
 }
 
+function codexCatalogAuth(config: ResolvedProviderConfig): CodexAuthContext {
+  if (!usesSharedOAuth()) return requireCodexAuthContext()
+  if (!config.oauthAccountId || !config.apiKey) {
+    throw new Error(
+      "No shared Codex account is available for the model catalog",
+    )
+  }
+  return { accountId: config.oauthAccountId, accessToken: config.apiKey }
+}
+
 async function loadCodexCatalog(
   c: Context,
+  auth: CodexAuthContext,
   fallback: CodexCatalogResult | null = null,
 ): Promise<CodexCatalogResult | Response | null> {
-  const auth = requireCodexAuthContext()
   const { accountId } = auth
   // Codex appends its version after the configured catalog query parameters.
   const version = c.req.queries("client_version")?.at(-1)
@@ -530,7 +587,7 @@ async function tryGetCodexCatalog(
     })
     if (!providerConfig) return null
 
-    const result = await loadCodexCatalog(c)
+    const result = await loadCodexCatalog(c, codexCatalogAuth(providerConfig))
     if (result instanceof Response) {
       logger.warn("models.codex.catalog_fallback", {
         statusCode: result.status,
