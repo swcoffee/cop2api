@@ -3,8 +3,10 @@ import {
   usesSharedConfig,
   ConfigUnavailableError,
 } from "@copilot-api/runtime/config/shared-config-context"
-import { postgresUsageAdmission } from "./lib/token-usage/postgres-admission"
-import { apiKeyPolicyMiddleware } from "./lib/auth/api-key-policy"
+import {
+  apiKeyPolicyMiddleware,
+  postgresUsageAdmission,
+} from "./lib/auth/api-key-policy"
 import {
   appendGatewayLog,
   GATEWAY_INSTANCE_HEADER,
@@ -210,7 +212,7 @@ export function createServer(options: CreateServerOptions = {}): Hono {
       )
     })
   }
-  if (process.env.COPILOT_API_USAGE_POSTGRES_URL !== undefined)
+  if (process.env.COPILOT_API_POSTGRES_URL !== undefined)
     server.use("*", postgresUsageAdmission)
   server.use("*", apiKeyPolicyMiddleware)
 

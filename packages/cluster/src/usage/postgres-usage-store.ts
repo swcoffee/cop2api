@@ -1,18 +1,19 @@
 import postgres from "postgres"
 
-import { ApiKeyQuotaLedger } from "~/lib/auth/api-key-quota"
-import { VIDEO_USAGE_POLL_INTERVAL_MS } from "~/lib/video-settlement/db"
 import type { ApiKeyQuotaBucket } from "@copilot-api/core/types/api-key"
 import type {
   PersistedTokenUsageEvent,
   VideoUsageJob,
+  UsageStore,
+  UsageDatabaseOperations,
 } from "@copilot-api/core/types/token-usage"
 
 import { makePostgresAttachmentOperations } from "./postgres-attachments"
 import { makePostgresSessionResolver } from "./postgres-sessions"
-import type { UsageDatabaseOperations } from "./worker-client"
-import { makePostgresUsageQueries } from "./postgres-queries"
-import type { UsageStore } from "./usage-store"
+import {
+  makePostgresUsageQueries,
+  type PostgresUsageQueryOptions,
+} from "./postgres-queries"
 
 type PgUsageStore = UsageStore
   & ReturnType<typeof makePostgresAttachmentOperations> & {
@@ -23,17 +24,29 @@ type PgUsageStore = UsageStore
     ): UsageDatabaseOperations["resolveOAuthSessionAccount"]
   }
 
+export interface PostgresUsageOptions extends PostgresUsageQueryOptions {
+  quotaBuckets: (
+    id: string,
+    costNanos: number,
+    at: number,
+  ) => Array<ApiKeyQuotaBucket>
+  videoUsagePollIntervalMs: number
+}
+
 async function insertEvent(
   tx: postgres.TransactionSql,
   event: PersistedTokenUsageEvent,
+  quotaBuckets: PostgresUsageOptions["quotaBuckets"],
 ) {
   const rows = await tx`INSERT INTO token_usage_events ${tx({ ...event })}
     ON CONFLICT DO NOTHING RETURNING id`
   if (!rows.length) return false
   if (event.api_key_id && event.api_key_cost_nanos != null) {
-    const delta = new ApiKeyQuotaLedger()
-    delta.add(event.api_key_id, event.api_key_cost_nanos, event.created_at_ms)
-    const buckets = delta.snapshot()
+    const buckets = quotaBuckets(
+      event.api_key_id,
+      event.api_key_cost_nanos,
+      event.created_at_ms,
+    )
     if (buckets.length)
       await tx`INSERT INTO api_key_quota_usage ${tx(buckets.map((bucket) => ({ ...bucket })))}
       ON CONFLICT(api_key_id, period, period_start_ms) DO UPDATE SET
@@ -42,7 +55,10 @@ async function insertEvent(
   return true
 }
 
-export function createPostgresUsageStore(url: string): PgUsageStore {
+export function createPostgresUsageStore(
+  url: string,
+  options: PostgresUsageOptions,
+): PgUsageStore {
   const sql = postgres(url, {
     max: 64,
     connect_timeout: 5,
@@ -63,7 +79,7 @@ export function createPostgresUsageStore(url: string): PgUsageStore {
     onnotice: () => {},
   })
   return {
-    ...makePostgresUsageQueries(sql),
+    ...makePostgresUsageQueries(sql, options),
     ...makePostgresAttachmentOperations(sql),
     sessionResolver: (read) => makePostgresSessionResolver(sql, read),
     async ready() {
@@ -88,14 +104,14 @@ export function createPostgresUsageStore(url: string): PgUsageStore {
           || !event.provider_name
           || !id
         ) {
-          return insertEvent(tx, event)
+          return insertEvent(tx, event, options.quotaBuckets)
         }
         const [job] = await tx<
           Array<{ settled: number }>
         >`SELECT settled FROM api_key_video_jobs
           WHERE provider_name = ${event.provider_name} AND request_id = ${id} FOR UPDATE`
         if (job?.settled) return false
-        const inserted = await insertEvent(tx, event)
+        const inserted = await insertEvent(tx, event, options.quotaBuckets)
         if (job)
           await tx`UPDATE api_key_video_jobs SET settled = 1, next_poll_at_ms = NULL
           WHERE provider_name = ${event.provider_name} AND request_id = ${id}`
@@ -132,7 +148,7 @@ export function createPostgresUsageStore(url: string): PgUsageStore {
       const row = {
         ...job,
         next_poll_at_ms:
-          job.api_key_id ? Date.now() + VIDEO_USAGE_POLL_INTERVAL_MS : null,
+          job.api_key_id ? Date.now() + options.videoUsagePollIntervalMs : null,
       }
       await sql`INSERT INTO api_key_video_jobs ${sql(row)} ON CONFLICT(provider_name, request_id) DO NOTHING`
     },

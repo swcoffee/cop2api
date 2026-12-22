@@ -2,7 +2,10 @@ import { expect, test } from "bun:test"
 import { randomBytes } from "node:crypto"
 import postgres from "postgres"
 
-import { readAppConfigDocument } from "../src/config/config-document"
+import {
+  createConfigRevision,
+  readAppConfigDocument,
+} from "../src/config/config-document"
 import { createPostgresConfigStore } from "../src/config/postgres-config-store"
 import {
   assertFileConfigMode,
@@ -16,7 +19,7 @@ import {
   withFreshSharedConfig,
 } from "../src/config/shared-config-context"
 
-const urlVar = "COPILOT_API_CONFIG_POSTGRES_URL"
+const urlVar = "COPILOT_API_POSTGRES_URL"
 const keyVar = "COPILOT_API_CONFIG_ENCRYPTION_KEY"
 const testUrl = process.env.COPILOT_API_TEST_CONFIG_POSTGRES_URL
 
@@ -31,6 +34,7 @@ test("file-only controls reject even an empty explicit PostgreSQL setting", asyn
     setEnv(urlVar)
     expect(usesSharedConfig()).toBe(false)
     expect(assertFileConfigMode).not.toThrow()
+    expect(createConfigRevision("{}")).not.toBe(createConfigRevision("{}\n"))
 
     setEnv(urlVar, "")
     expect(usesSharedConfig()).toBe(true)
@@ -79,6 +83,20 @@ test.skipIf(!testUrl)(
       await withFreshSharedConfig(async () => {
         const initial = currentSharedSnapshot()
         expect(initial).toEqual({ revision: 1, config: config("fixture-one") })
+
+        const revision = createConfigRevision(
+          '{"modelMappings":{"longAlias":["a","b"],"x":"c"}}',
+        )
+        expect(
+          createConfigRevision(
+            '{"modelMappings":{"x":"c","longAlias":["a","b"]}}',
+          ),
+        ).toBe(revision)
+        expect(
+          createConfigRevision(
+            '{"modelMappings":{"x":"c","longAlias":["b","a"]}}',
+          ),
+        ).not.toBe(revision)
 
         await external.write(config("fixture-two"), 1)
         expect(currentSharedSnapshot()).toBe(initial)

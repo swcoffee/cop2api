@@ -1,20 +1,22 @@
 import type postgres from "postgres"
 
-import { tokenUsageProviderColumn } from "./db"
-import {
-  queryTokenUsageDailySummary,
-  queryTokenUsageEventsPage,
-  queryTokenUsageSessionsPage,
-  queryTokenUsageSummary,
-} from "./queries"
 import type {
   UsageQueryParameter,
   UsageQueryReader,
   UsageQueryRow,
-} from "./query-reader"
+  UsageStore,
+  TokenUsagePeriod,
+  TokenUsageQuery,
+  TokenUsagePageInput,
+  TokenUsageSummary,
+  TokenUsageDailySummary,
+  TokenUsageEventsPage,
+  TokenUsageSessionsPage,
+} from "@copilot-api/core/types/token-usage"
 
 export function createPostgresUsageQueryReader(
   sql: Pick<postgres.Sql, "unsafe">,
+  tokenUsageProviderColumn: string,
 ): UsageQueryReader {
   return {
     dayTuple: "(?::text, ?::bigint, ?::bigint)",
@@ -80,32 +82,74 @@ export function createPostgresUsageQueryReader(
   }
 }
 
-export function makePostgresUsageQueries(sql: postgres.Sql) {
+export interface PostgresUsageQueryOptions {
+  tokenUsageProviderColumn: string
+  queryTokenUsageSummary: (
+    period: TokenUsagePeriod,
+    nowMs: number,
+    query: TokenUsageQuery | undefined,
+    reader: UsageQueryReader,
+  ) => Promise<TokenUsageSummary>
+  queryTokenUsageDailySummary: (
+    period: TokenUsagePeriod,
+    nowMs: number,
+    query: TokenUsageQuery | undefined,
+    reader: UsageQueryReader,
+  ) => Promise<TokenUsageDailySummary>
+  queryTokenUsageEventsPage: (
+    input: TokenUsagePageInput,
+    nowMs: number,
+    reader: UsageQueryReader,
+  ) => Promise<TokenUsageEventsPage>
+  queryTokenUsageSessionsPage: (
+    input: TokenUsagePageInput,
+    nowMs: number,
+    reader: UsageQueryReader,
+  ) => Promise<TokenUsageSessionsPage>
+}
+
+export function makePostgresUsageQueries(
+  sql: postgres.Sql,
+  options: PostgresUsageQueryOptions,
+) {
+  const {
+    queryTokenUsageSummary,
+    queryTokenUsageDailySummary,
+    queryTokenUsageEventsPage,
+    queryTokenUsageSessionsPage,
+  } = options
   // Each response combines several reads. Hold one snapshot across them so a
   // write from another gateway cannot make totals disagree with their items.
   const snapshot = <T>(read: (reader: UsageQueryReader) => Promise<T>) =>
     sql.begin("isolation level repeatable read read only", (transaction) =>
-      read(createPostgresUsageQueryReader(transaction)),
+      read(
+        createPostgresUsageQueryReader(
+          transaction,
+          options.tokenUsageProviderColumn,
+        ),
+      ),
     )
 
   return {
     getTokenUsageSummary: (
-      ...[period, nowMs, query]: Parameters<typeof queryTokenUsageSummary>
+      ...[period, nowMs, query]: Parameters<UsageStore["getTokenUsageSummary"]>
     ) =>
       snapshot((reader) =>
         queryTokenUsageSummary(period, nowMs, query, reader),
       ),
     getTokenUsageDailySummary: (
-      ...[period, nowMs, query]: Parameters<typeof queryTokenUsageDailySummary>
+      ...[period, nowMs, query]: Parameters<
+        UsageStore["getTokenUsageDailySummary"]
+      >
     ) =>
       snapshot((reader) =>
         queryTokenUsageDailySummary(period, nowMs, query, reader),
       ),
     getTokenUsageEventsPage: (
-      ...[input, nowMs]: Parameters<typeof queryTokenUsageEventsPage>
+      ...[input, nowMs]: Parameters<UsageStore["getTokenUsageEventsPage"]>
     ) => snapshot((reader) => queryTokenUsageEventsPage(input, nowMs, reader)),
     getTokenUsageSessionsPage: (
-      ...[input, nowMs]: Parameters<typeof queryTokenUsageSessionsPage>
+      ...[input, nowMs]: Parameters<UsageStore["getTokenUsageSessionsPage"]>
     ) =>
       snapshot((reader) => queryTokenUsageSessionsPage(input, nowMs, reader)),
   }
