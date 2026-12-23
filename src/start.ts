@@ -12,6 +12,7 @@ import {
   mergeConfigWithDefaults,
 } from "@copilot-api/runtime/config"
 import {
+  hasSharedClientKeys,
   startSharedConfig,
   stopSharedConfig,
   usesSharedConfig,
@@ -181,13 +182,13 @@ export async function runServer(options: RunServerOptions): Promise<void> {
       mergeConfigWithDefaults()
     : await withConfigMutation(mergeConfigWithDefaults)
 
-  const configuredApiKeys = getConfiguredApiKeys()
-  const binding = resolveServerBinding(
-    options.host,
-    configuredApiKeys.length > 0,
-  )
+  const hasApiKeys =
+    usesSharedConfig() ?
+      await hasSharedClientKeys()
+    : getConfiguredApiKeys().length > 0
+  const binding = resolveServerBinding(options.host, hasApiKeys)
 
-  const missingApiKeysMessage = getMissingApiKeysMessage()
+  const missingApiKeysMessage = hasApiKeys ? null : getMissingApiKeysMessage()
   if (missingApiKeysMessage) {
     consola.info(missingApiKeysMessage)
   }
@@ -273,13 +274,13 @@ export async function runServer(options: RunServerOptions): Promise<void> {
   const { settlePendingVideoUsage } =
     await import("./services/xai/video-usage-settlement")
   if (process.env.COPILOT_API_POSTGRES_URL !== undefined) {
-    const { getUsageWorker, isTokenUsageStorageEnabled } =
+    const { startLedgerAdmission, isTokenUsageStorageEnabled } =
       await import("./lib/token-usage/runtime")
     if (!isTokenUsageStorageEnabled())
       throw new Error(
         "PostgreSQL usage requires a supported SQLite runtime for local gateway state",
       )
-    await getUsageWorker().execute("checkUsageDatabase")
+    await startLedgerAdmission()
   }
   await startTokenUsageRetention()
   if (config.auth?.apiKeyConfigs?.some((key) => key.quota)) {

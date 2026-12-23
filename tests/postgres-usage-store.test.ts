@@ -19,7 +19,11 @@ import { providerResponsesHandlerDependencies } from "~/routes/provider/response
 import { createServer } from "~/server"
 import { makePostgresSessionResolver } from "@copilot-api/cluster/usage/postgres-sessions"
 import { createPostgresUsageStore } from "~/lib/token-usage/configured-operations"
-import { closeUsageStore, getUsageWorker } from "~/lib/token-usage/runtime"
+import {
+  closeUsageStore,
+  getUsageWorker,
+  startLedgerAdmission,
+} from "~/lib/token-usage/runtime"
 import type {
   PersistedTokenUsageEvent,
   VideoUsageJob,
@@ -334,6 +338,7 @@ test.skipIf(!maintenanceUrl)(
           body: JSON.stringify({ model: "fixture-model", input: "fixture" }),
         })
 
+      await startLedgerAdmission()
       expect((await request()).status).toBe(200)
       expect(upstreamCalls).toBe(1)
       expect((await gateway.request("/health")).status).toBe(503)
@@ -360,6 +365,22 @@ test.skipIf(!maintenanceUrl)(
     }
   },
   15_000,
+)
+
+test.skipIf(!maintenanceUrl)(
+  "ledger readiness rejects a read-only PostgreSQL session",
+  async () => {
+    const readonlyUrl = new URL(targetUrl)
+    readonlyUrl.searchParams.set("default_transaction_read_only", "on")
+    const readonly = createPostgresUsageStore(readonlyUrl.href)
+    const writable = createPostgresUsageStore(targetUrl.href)
+    try {
+      await writable.ready()
+      await expect(readonly.ready()).rejects.toThrow()
+    } finally {
+      await Promise.all([readonly.close(), writable.close()])
+    }
+  },
 )
 
 const page = { page: 1, pageSize: 10, period: "today" } as const
@@ -398,6 +419,11 @@ test.skipIf(!maintenanceUrl)(
       const buckets = (await second.readQuotaBuckets(0, 0)).filter(
         (bucket) => bucket.api_key_id === "fixture-key",
       )
+      expect(
+        await second.readQuotaBuckets(0, 0, ["absent", "fixture-key"]),
+      ).toEqual(buckets)
+      expect(await second.readQuotaBuckets(0, 0, ["absent"])).toEqual([])
+      expect(await second.readQuotaBuckets(0, 0, [])).toEqual([])
       expect(buckets).toHaveLength(3)
       expect(buckets.map((bucket) => bucket.used_cost_nanos)).toEqual([7, 7, 7])
       expect(await first.pruneTokenUsageEvents(now + 1)).toBe(1)

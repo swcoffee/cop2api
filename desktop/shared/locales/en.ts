@@ -40,6 +40,14 @@ const en = {
     save: 'Save key',
     cancel: 'Cancel',
     empty: 'No API keys configured.',
+    searchName: 'Search by name',
+    search: 'Search',
+    emptySearch: 'No matching API keys.',
+    loading: 'Loading API keys…',
+    pageSummary: 'Page {{page}} of {{pages}} · {{total}} keys',
+    pageSize: 'Per page',
+    previousPage: 'Previous',
+    nextPage: 'Next',
     unnamed: 'Unnamed key',
     removeConfirm: 'Delete this API key? Usage history will be preserved.',
     saveError: 'Could not save the API key',
@@ -49,6 +57,8 @@ const en = {
     isolateUsage: 'Restrict keys to their own usage',
     isolateUsageHint:
       'Off by default: keys can view all usage and history. When enabled, each key sees only its own usage and the web Subscriptions tab is hidden. Applies when saved; refresh the web page to update.',
+    isolateUsageLockedHint:
+      'Required in cluster mode. Each key can see only its own usage and the web Subscriptions tab is hidden.',
     exchangeRates: 'Exchange rates',
     exchangeRatesTitle: 'Exchange rates',
     exchangeRatesSubtitle: 'Configure currency conversion rates against 1 USD.',

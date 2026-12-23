@@ -84,8 +84,15 @@ export function createPostgresUsageStore(
     sessionResolver: (read) => makePostgresSessionResolver(sql, read),
     async ready() {
       const versions = await sql<
-        Array<{ version: number }>
-      >`SELECT version FROM copilot_usage.schema_migrations ORDER BY version`
+        Array<{ version: number; writable: boolean }>
+      >`SELECT version, current_setting('transaction_read_only') = 'off'
+          AND NOT EXISTS (
+            SELECT 1 FROM (VALUES ('copilot_usage.token_usage_events'),
+                                  ('copilot_usage.api_key_quota_usage')) AS ledger(name)
+            CROSS JOIN (VALUES ('SELECT'), ('INSERT'), ('UPDATE')) AS required(privilege)
+            WHERE NOT has_table_privilege(ledger.name, required.privilege)
+          ) AS writable
+        FROM copilot_usage.schema_migrations ORDER BY version`
       if (
         versions.length !== 2
         || versions[0]?.version !== 1
@@ -93,6 +100,10 @@ export function createPostgresUsageStore(
       )
         throw new Error(
           "Unsupported PostgreSQL usage schema; run the matching usage migration",
+        )
+      if (!versions[0]?.writable)
+        throw new Error(
+          "PostgreSQL usage accounting requires a writable primary and ledger table grants",
         )
     },
     async writeTokenUsageEvent(event) {
@@ -134,9 +145,12 @@ export function createPostgresUsageStore(
     // The PG ledger is already durable in the event transaction.
     flushApiKeyQuotas: () => Promise.resolve(),
     readQuotaBuckets: async (day, month, apiKeyId) =>
-      sql<
-        Array<ApiKeyQuotaBucket>
-      >`SELECT * FROM api_key_quota_usage WHERE ${apiKeyId === undefined ? sql`TRUE` : sql`api_key_id = ${apiKeyId}`} AND (period = 'lifetime'
+      sql<Array<ApiKeyQuotaBucket>>`SELECT * FROM api_key_quota_usage WHERE ${
+        apiKeyId === undefined ? sql`TRUE`
+        : Array.isArray(apiKeyId) ?
+          sql`api_key_id = ANY(${sql.array(apiKeyId)}::text[])`
+        : sql`api_key_id = ${apiKeyId}`
+      } AND (period = 'lifetime'
         OR period_start_ms >= CASE period WHEN 'day' THEN ${day}::bigint ELSE ${month}::bigint END)`,
     getVideoUsageJob: async (provider, id) =>
       (
