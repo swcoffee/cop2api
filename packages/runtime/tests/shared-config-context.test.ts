@@ -1,3 +1,4 @@
+import { migrateClusterDatabase } from "../../../scripts/cluster-postgres/migrate"
 import { expect, mock, spyOn, test } from "bun:test"
 import * as redisCache from "@copilot-api/cluster/config/redis-client-key-cache"
 import {
@@ -28,6 +29,7 @@ import {
   findActiveSharedClientKey,
   hasSharedClientKeys,
   listSharedClientKeys,
+  listSharedClientKeyOptions,
   listSharedClientKeysPage,
   listSharedClientKeysByIds,
   lookupSharedClientKey,
@@ -98,6 +100,7 @@ test.skipIf(!testUrl)(
         ConfigUnavailableError,
       )
       expect(currentSharedSnapshot).toThrow("No shared configuration snapshot")
+      await migrateClusterDatabase(driver)
       await external.provision(config("fixture-one"))
       await driver`ALTER TABLE copilot_config.document RENAME COLUMN client_key_version TO old_version`
       await expect(startSharedConfig()).rejects.toThrow(
@@ -249,6 +252,9 @@ function fakeSharedServices() {
     findActiveClientKey: mock(() => Promise.resolve(fixtureKey)),
     hasClientKeys: mock(() => Promise.resolve(true)),
     listClientKeys: mock(() => Promise.resolve([fixtureKey])),
+    listClientKeyOptions: mock(() =>
+      Promise.resolve({ items: [], hasMore: false }),
+    ),
     listClientKeysPage: mock((_query: ClientKeyPageQuery) =>
       Promise.resolve({
         items: [toClientKeyListItem(fixtureKey)],
@@ -432,6 +438,15 @@ test("shared config writes neither load nor replace client keys", async () => {
 test("scoped key administration never falls back to a full key list", async () => {
   await withFakeSharedServices(async ({ store }) => {
     const query = { page: 1, pageSize: 20, name: "fixture" }
+    const options = { name: "fixture", limit: 20, activeOnly: true }
+    expect(await listSharedClientKeyOptions(options)).toEqual({
+      items: [],
+      hasMore: false,
+    })
+    store.listClientKeyOptions.mockRejectedValueOnce(new Error("PG down"))
+    await expect(listSharedClientKeyOptions(options)).rejects.toBeInstanceOf(
+      ConfigUnavailableError,
+    )
     expect(await listSharedClientKeysPage(query)).toEqual({
       items: [toClientKeyListItem(fixtureKey)],
       total: 1,

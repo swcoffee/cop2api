@@ -1,3 +1,4 @@
+import { prepareClusterSchema } from "../../../tests/fixtures/postgres-cluster-schema"
 import { test, expect } from "bun:test"
 import { randomBytes, randomUUID, createHash } from "node:crypto"
 import { SQL, RedisClient } from "bun"
@@ -54,7 +55,7 @@ test.skipIf(!primary || !redisUrl)(
     try {
       await dbc`CREATE DATABASE ${dbc(name)}`
       created = true
-      await a.provision()
+      await prepareClusterSchema(url.href)
       await b.check()
       a.subscribe()
       b.subscribe()
@@ -63,6 +64,21 @@ test.skipIf(!primary || !redisUrl)(
       await expect(b.seed("codex", tokens)).rejects.toThrow("already present")
       const rows: unknown = await db`SELECT * FROM copilot_config.oauth_account`
       expect(JSON.stringify(rows)).not.toContain(tokens.refreshToken)
+      const [seeded] = await db<
+        Array<{
+          created_at: Date
+          updated_at: Date
+          created_by: string
+          updated_by: string
+          deleted: boolean
+        }>
+      >`SELECT created_at, updated_at, created_by, updated_by, deleted FROM copilot_config.oauth_account WHERE provider='codex'`
+      expect(seeded).toMatchObject({
+        created_by: "admin",
+        updated_by: "admin",
+        deleted: false,
+      })
+      expect(seeded.created_at).toEqual(seeded.updated_at)
       expect(await b.list("codex")).toEqual(["acct"])
       expect(
         await b.resolve(
@@ -92,6 +108,20 @@ test.skipIf(!primary || !redisUrl)(
       expect(exchanges).toBe(1)
       expect(values).toEqual([updated, updated, updated, updated])
       expect(await b.read("codex", "acct")).toEqual(updated)
+      const [refreshed] = await db<
+        Array<{
+          created_at: Date
+          modified: boolean
+          created_by: string
+          updated_by: string
+        }>
+      >`SELECT created_at, updated_at > created_at AS modified, created_by, updated_by FROM copilot_config.oauth_account WHERE provider='codex'`
+      expect(refreshed).toMatchObject({
+        created_at: seeded.created_at,
+        modified: true,
+        created_by: "admin",
+        updated_by: "system",
+      })
       const leaseName = (p: string) =>
         "copilot-api:oauth:lock:v1:"
         + createHash("sha256")
@@ -139,6 +169,20 @@ test.skipIf(!primary || !redisUrl)(
       expect(await cmds.get(leaseName("codex"))).toBe(successor)
       await cmds.del(leaseName("codex"))
       expect(await a.read("codex", "acct")).toEqual(repaired)
+      const [repairAudit] = await db<
+        Array<{
+          created_at: Date
+          modified: boolean
+          created_by: string
+          updated_by: string
+        }>
+      >`SELECT created_at, updated_at > created_at AS modified, created_by, updated_by FROM copilot_config.oauth_account WHERE provider='codex'`
+      expect(repairAudit).toMatchObject({
+        created_at: seeded.created_at,
+        modified: true,
+        created_by: "admin",
+        updated_by: "admin",
+      })
       await a.seed("xai", tokens)
       await expect(
         a.resolve(
@@ -152,6 +196,19 @@ test.skipIf(!primary || !redisUrl)(
         b.resolve("xai", "acct", () => false, refresh),
       ).rejects.toThrow("unknown")
       expect(exchanges).toBe(1)
+      await db`UPDATE copilot_config.oauth_account SET deleted=true WHERE provider='xai' AND account_id='acct'`
+      expect(await a.list("xai")).toEqual([])
+      expect(await b.read("xai", "acct")).toBeNull()
+      expect(await b.status("xai", "acct")).toBeNull()
+      expect(await b.resolve("xai", "acct", () => false, refresh)).toBeNull()
+      await expect(b.seed("xai", tokens)).rejects.toThrow("already present")
+      await expect(b.seed("xai", repaired, "", 1)).rejects.toThrow(
+        "Credential revision changed",
+      )
+      const [tombstone] = await db<
+        Array<{ revision: number; deleted: boolean }>
+      >`SELECT revision, deleted FROM copilot_config.oauth_account WHERE provider='xai' AND account_id='acct'`
+      expect(tombstone).toEqual({ revision: 1, deleted: true })
       const gh = { accountId: "7", login: "fixture", token: "fixture-github" }
       await a.seed("github-copilot", gh, "github.com/copilot")
       expect(await a.list("github-copilot", "other.example/copilot")).toEqual(
@@ -249,7 +306,7 @@ test.skipIf(!primary || !redisUrl)(
     try {
       await admin`CREATE DATABASE ${admin(name)}`
       created = true
-      await direct.provision()
+      await prepareClusterSchema(target.href)
       await direct.seed("codex", tokens)
       await new Promise<void>((resolve, reject) => {
         listener.once("error", reject)
@@ -318,7 +375,7 @@ test.skipIf(!primary || !redisUrl)(
     try {
       await admin`CREATE DATABASE ${admin(name)}`
       created = true
-      await a.provision()
+      await prepareClusterSchema(target.href)
       for (const provider of ["codex", "xai"] as const) {
         const cache =
           "copilot-api:oauth:access:v1:"
@@ -476,7 +533,7 @@ test.skipIf(!primary || !redisUrl)(
     try {
       await admin`CREATE DATABASE ${admin(name)}`
       created = true
-      await a.provision()
+      await prepareClusterSchema(target.href)
       await a.seed("codex", tokens)
       const fresh = (v: { expiresAt: number }) => v.expiresAt > Date.now()
       const updated = {
@@ -582,7 +639,7 @@ test.skipIf(!primary || !redisUrl)(
     try {
       await admin`CREATE DATABASE ${admin(name)}`
       created = true
-      await a.provision()
+      await prepareClusterSchema(target.href)
       const original = { ...tokens, expiresAt: Date.now() + 3600_000 }
       const fresh = () => true
       const refresh = () => Promise.resolve(original)

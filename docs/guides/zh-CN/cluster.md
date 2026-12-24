@@ -43,14 +43,22 @@ PostgreSQL 保存网关配置、客户端密钥、用量和额度、视频结算
 
 **时区。** 新部署可使用示例中的 `TZ=Etc/UTC`。迁移时，导入进程和所有副本都要沿用旧网关的实际时区。例如，旧网关按北京时间结算，就在运行导入命令前执行 `export TZ=Asia/Shanghai`，并给两个网关进程都设置 `TZ=Asia/Shanghai`。如果使用旧版 Compose 文件，检查 `services.copilot-api.environment` 下是否有 `TZ:`，缺少时补上。日、月额度按本地零点计算，切换时区可能导致网关读不到当期已用额度。
 
-### 用量表和可选的 SQLite 导入
+### 集群表结构与可选的 SQLite 导入
 
 使用和准备运行的网关**同一个 tag 或 commit** 的源码，按该版本要求使用 Bun，并按 lockfile 安装依赖。临时将 `COPILOT_API_POSTGRES_URL` 设为部署账号的连接串。每次部署显式执行一次迁移，不让各网关实例启动时自动迁移：
 
 ```sh
 bun install --frozen-lockfile
-bun scripts/usage-postgres/migrate.ts
+bun scripts/cluster-postgres/migrate.ts
 ```
+
+[集群建表 SQL](../../../scripts/cluster-postgres/schema.sql) 在一个事务中创建 `copilot_usage`、`copilot_config` 两个 schema 下的全部八张业务表、约束、索引及单独的版本记录表。相同版本重复运行不会改动数据。网关和 seed 命令都不建表。
+
+**不支持旧实验版 PostgreSQL 结构原地升级。** 命令会拒绝修改旧结构。保留旧库和加密密钥的备份，用独立空库初始化新版。切流前核对需要保留的历史用量、额度、配置及凭据；不要混用不同版本的网关。
+
+八张业务表都有 `created_by`、`created_at`、`updated_by`、`updated_at`、`deleted`，迁移版本表除外。审计时间用 `timestamptz` 保存绝对时刻，不改变按本地时区划分的额度周期。
+
+吊销客户端密钥、清理过期用量事件和附件均为软删除，正常查询不再返回这些行。吊销不会删除密钥的用量记录，也不会重置额度；主动复用相同 ID 会继承原有用量和余额。保留期**不是物理删除策略或磁盘上限**：历史行及其中的加密密钥、附件链接仍保存在数据库和备份中。请限制数据库访问并监控磁盘空间；此版本不会自动物理清理。单机 SQLite 的保留策略不变。
 
 没有历史用量的新部署可跳过导入。如果要迁移已有数据：
 
@@ -59,17 +67,17 @@ bun scripts/usage-postgres/migrate.ts
 3. 对空的 PostgreSQL 用量表运行 SQLite 只读导入：
 
    ```sh
-   bun scripts/usage-postgres/import-sqlite.ts /path/to/copilot-api.sqlite
+   bun scripts/cluster-postgres/import-sqlite.ts /path/to/copilot-api.sqlite
    ```
 
 导入保留事件 ID，提交前对账事件数、Token 数、成本、额度和视频任务。已被保留策略清理、但已记入账本的历史费用不会丢，尚未记账的费用也会计入。SQLite 快照不会被修改。同一份快照重复导入不会重复写入；已导入过一次的数据库不支持换一份快照重新导入。保留源快照。
 
 ### 附件链接、会话绑定和冷却
 
-先停掉所有网关。上述迁移会在原 `copilot_usage` 下安装 v2，不会改写 v1 用量或导入标记。给运行账号授予两张新表的 SELECT、INSERT、DELETE 权限。**在启动新版前**，单独导入旧 SQLite 中的附件链接和会话绑定；已运行 v1 PostgreSQL 的也需要做，因为这两张表以前仍在本地：
+若附件链接和绑定仍在 SQLite，为运行账号授予绑定表的 SELECT/INSERT 权限和附件表的 SELECT/INSERT/UPDATE 权限。**启动节点前**，分别导入旧 SQLite 中相应的数据：
 
 ```sh
-bun scripts/usage-postgres/import-state.ts /path/to/stopped-gateway.sqlite
+bun scripts/cluster-postgres/import-state.ts /path/to/stopped-gateway.sqlite
 ```
 
 应使用一致且唯一的权威 SQLite 快照。无需清空原有 PG 用量，但两张目标状态表必须是空的。导入会在同一事务内校验行数，相同数据可安全重跑，不输出附件链接或凭据。若之前已在多台上产生了不同的绑定或链接，先离线对账，不要连续导入不同快照。只有明确接受空状态才跳过：老会话可能重新选择账号，历史图片可能因找不到链接而保留内联数据。
@@ -85,12 +93,10 @@ bun scripts/usage-postgres/import-state.ts /path/to/stopped-gateway.sqlite
 准备完整的 `/secure/config.json`，包含管理员密钥和所需的客户端密钥；即便监听回环地址，客户端密钥列表为空也不会放行受保护请求。迁移已有网关时，使用核对过的最新完整配置。用 `openssl rand -base64 32` 生成 32 字节随机密钥，通过私有渠道注入迁移工具和每个副本，不写入日志或配置文档。密钥丢失后，仅有数据库备份无法解密。
 
 ```sh
-bun scripts/config-postgres/seed.ts /secure/config.json
+bun scripts/cluster-postgres/config-seed.ts /secure/config.json
 ```
 
-将示例中的 `<matching-release-tag>` 替换为初始化工具对应的版本。用建表账号执行一次。脚本验证文件，创建 `copilot_config.document` 和 `copilot_config.client_api_keys`，不会覆盖已有数据。每个客户端密钥单独一行，只有 bearer 密钥原文加密，数据库读者可以看到带密钥保护的指纹、名称、状态、到期时间、模型白名单和策略。运行账号需要数据库 CONNECT、`copilot_config` 的 USAGE、`document` 的 SELECT/UPDATE，以及 `client_api_keys` 的 SELECT/INSERT/UPDATE/DELETE。所有网关必须连接主库，不能使用只读副本。未初始化、密钥错误或数据库不可用都会阻止正常启动。源配置仅作为受保护的备份保留。
-
-**已有 PostgreSQL 部署请注意，v2.11.0 的配置表和实验版 `encrypted_document` 表均不支持原地升级。** 请先停止全部网关，备份数据库和原加密密钥。核对最新配置后，用 `seed.ts` 在全新的 `copilot_config` 下初始化。保留原客户端密钥 ID，确保能关联已有用量。初始化脚本不会复制用量或 OAuth 数据，恢复流量前请分别核对。
+配置只需导入一次。脚本验证文件，向已建好的配置表和客户端密钥表写入初始数据，不会覆盖已有数据。每个客户端密钥单独一行，只有 bearer 密钥原文加密，数据库读者可以看到带密钥保护的指纹、名称、状态、到期时间、模型白名单和策略。运行账号需要数据库 CONNECT、`copilot_config` 的 USAGE、`document` 的 SELECT/UPDATE，以及 `client_api_keys` 的 SELECT/INSERT/UPDATE。升级后请核对新建对象的 schema 和自增序列权限。所有网关必须连接主库，不能使用只读副本。未初始化、密钥错误或数据库不可用都会阻止正常启动。源配置仅作为受保护的备份保留。
 
 <a id="oauth"></a>
 
@@ -98,23 +104,19 @@ bun scripts/config-postgres/seed.ts /secure/config.json
 
 如果你管理多个网关副本，请将 OAuth 凭据保存在同一个 PostgreSQL 主库中，**不要使用多个副本都能写入的共享数据目录**。此功能支持 GitHub Copilot、Codex 和 xAI；除非显式启用，否则现有部署仍从本地文件读取凭据。使用此功能仍须遵守各服务商的订阅共享条款。
 
-仅使用上游 API Key 或由各节点独立管理账号时，跳过本节且不设置开关。共享 OAuth 需要用建表账号初始化一次，不会自动复制任何账号。网关运行账号需要 schema 的 USAGE 和表的 SELECT/UPDATE；导入、修复操作还需要相应写权限。
-
-```sh
-bun scripts/oauth-postgres.ts init
-```
+仅使用上游 API Key 或由各节点独立管理账号时，跳过本节且不设置开关。即使没有启用共享 OAuth，统一建表时也会创建凭据表。网关运行账号需要 schema 的 USAGE 和表的 SELECT/UPDATE；导入、修复操作还需要相应写权限。
 
 **先停止旧的本地凭据刷新进程，再导入。** 每个账号准备一份仅授权用户可读的 JSON 文件，不要使用整份配置或账号存储文件。Codex 和 xAI 需要现有账号的 `accountId`、`accessToken`、`refreshToken`、`expiresAt`（Unix 时间戳，单位为毫秒），可选 `alias`。GitHub 需要 `accountId`、`login`、`token`，可选 `alias`；网关会自行换取 Copilot bearer token。每个账号导入一次。导入或修复 Codex/xAI 凭据时，工具必须能连接各副本使用的同一 Redis，才能在 PG 提交前使旧缓存失效：
 
 ```sh
-bun scripts/oauth-postgres.ts seed codex /private/codex-account.json
-bun scripts/oauth-postgres.ts seed xai /private/xai-account.json
-bun scripts/oauth-postgres.ts seed github-copilot /private/copilot-account.json --scope github.com/copilot
+bun scripts/cluster-postgres/oauth.ts seed codex /private/codex-account.json
+bun scripts/cluster-postgres/oauth.ts seed xai /private/xai-account.json
+bun scripts/cluster-postgres/oauth.ts seed github-copilot /private/copilot-account.json --scope github.com/copilot
 ```
 
 GitHub 的 scope 由小写企业主机名（默认为 `github.com`）、斜杠和应用名（`copilot` 或 `opencode`）组成。导入时使用与副本配置匹配的 scope。普通配置、客户端 API Key 和上游服务选择仍由共享配置管理，不放入凭据表。多个账号并存时，显式设置 `providers.<provider>.accountId` 来指定默认账号，不要依赖导入顺序。
 
-初始化并按需导入账号后，在**每个网关副本**上显式设置以下变量。不要同时运行使用同一轮换令牌的旧刷新进程，不要挂载本地凭据文件作为回退，也不要使用 `--show-token`；变更凭据请走离线流程。
+导入需要共享的账号后，在**每个网关副本**上显式设置以下变量。不要同时运行使用同一轮换令牌的旧刷新进程，不要挂载本地凭据文件作为回退，也不要使用 `--show-token`；变更凭据请走离线流程。
 
 ```dotenv
 COPILOT_API_SHARED_OAUTH=1
@@ -168,12 +170,12 @@ SELECT revision, created_at, updated_at,
        settings -> 'modelMappings' AS mappings,
        settings ->> 'responsesImageSoftLimit' AS image_limit,
        settings #>> '{upstreamTransport,headersTimeoutMs}' AS headers_timeout_ms
-FROM copilot_config.document;
+FROM copilot_config.document WHERE NOT deleted;
 ```
 
 其余字段使用 AES-256-GCM 加密后写入 `encrypted_secrets`，包括 Admin Key、Provider 配置、认证信息、自定义提示词和未知顶层字段。Client API Keys 和共享 OAuth 凭据仍独立存储。
 
-**SQL 仅用于查询。** `settings` 和 `revision` 都参与完整性校验，直接修改任一项都会导致校验失败。请通过控制台或 `apply.ts` 保存，网关会同时更新版本号和 `updated_at`，保留 `created_at`。
+**SQL 仅用于查询。** `settings` 和 `revision` 都参与完整性校验，直接修改任一项都会导致校验失败。请通过控制台或 `config-apply.ts` 保存，网关会同时更新版本号和 `updated_at`，保留 `created_at`。
 
 普通客户端 Key 只能查看自身用量，不能查看订阅额度。即使导入配置包含 `auth.isolateApiKeyUsage: false`，集群也会强制隔离；管理员仍可查看汇总用量。
 
@@ -187,14 +189,14 @@ Client API Key、Provider 设置、模型映射等可通过 Web Console 的结�
 
 登录 Web Console 后可在**高级配置 → 可视化表单**中修改非敏感设置，包括图片上传开关和图片数量上限。保存时会校验 PostgreSQL 版本；如有冲突，请重新加载并核对改动。共享模式不开放原始 JSON 和凭据字段。
 
-共享模式关闭原始文档编辑器，避免通过它暴露完整解密内容。高级普通配置操作需要准备完整且核对过的最新目标文档，不包含 `auth.apiKeyConfigs` 或 `auth.apiKeys`。用 `bun scripts/config-postgres/apply.ts --show-revision` 查看当前普通配置版本，再用 `bun scripts/config-postgres/apply.ts /secure/desired.json --revision N` 提交。普通提交保留客户端密钥，并拒绝含密钥数组的文档。出现冲突或网络中断先核对版本及修改，切勿盲目重试。
+共享模式关闭原始文档编辑器，避免通过它暴露完整解密内容。高级普通配置操作需要准备完整且核对过的最新目标文档，不包含 `auth.apiKeyConfigs` 或 `auth.apiKeys`。用 `bun scripts/cluster-postgres/config-apply.ts --show-revision` 查看当前普通配置版本，再用 `bun scripts/cluster-postgres/config-apply.ts /secure/desired.json --revision N` 提交。普通提交保留客户端密钥，并拒绝含密钥数组的文档。出现冲突或网络中断先核对版本及修改，切勿盲目重试。
 
 共享模式下，`/admin/api-keys/server-keys` 的 GET 和 PUT 响应均返回 `apiKeys: []`，管理员密钥也留空。PUT 请求携带 `apiKeys` 数组会返回 HTTP 409，空数组也一样。请使用 `GET /admin/api-keys` 获取列表、`PUT /admin/api-keys` 保存单个密钥、`DELETE /admin/api-keys/:id` 吊销单个密钥。整体替换仅支持离线操作。
 
 如需离线整体替换客户端密钥，先暂停入口，等待请求完成并停止全部网关，准备核对过的完整最新文档，且仅包含一个明确的密钥数组（`auth.apiKeyConfigs` 或旧版 `auth.apiKeys`，空数组代表吊销所有客户端密钥）。密钥编辑不再增加普通配置版本，只检查普通版本无法防止覆盖另一方单独修改的密钥。严禁在网关运行时使用整体替换。使用缓存的集群须向工具传入与所有网关一致的 Redis URL，再执行：
 
 ```sh
-bun scripts/config-postgres/apply.ts /secure/desired.json --revision N --replace-client-keys
+bun scripts/cluster-postgres/config-apply.ts /secure/desired.json --revision N --replace-client-keys
 ```
 
 工具等待两次缓存失效操作完成。如果提交或失效结果不明确，保持所有网关停止，核对数据库，并仅清理客户端鉴权缓存命名空间或等待缓存全部过期后再启动。重试已经成功的替换不一定能找到之前变化的指纹。暂不提供明文导出或自动轮换加密密钥。
@@ -209,7 +211,7 @@ PG 模式不支持本地 CLI 的 auth/provider 命令、Desktop 管理，或在 
 
 ## 7. 备份、恢复与回滚
 
-**旧 v1 网关不能直接连 v2 库回滚**：它只接受唯一的 v1 迁移记录，连 v2 会导致就绪检查失败。若需要回退旧程序，先停写，向独立数据库恢复已验证的 v1 备份，并对升级后的新增写入完成对账后再开放流量。
+**不能混用 schema 版本**：网关版本必须与当前数据库结构匹配。若需回退，先停止写入，将已验证的升级前备份恢复到独立数据库，并对备份后的新增写入完成对账再恢复流量。
 
 所有计费请求都会检查本节点的账本健康状态。未配置金额额度的 Key 无需逐请求查询账本。探测会校验 schema、事务可写和账本表权限，不写入虚构用量。节点启动时和此后每 30 秒检查账本；检查失败或发现用量写入失败，就拒绝后续请求，直到探测成功。探测卡住时，旧结果最多有效 35 秒。已获准的请求仍可能因 PG 故障漏记异步用量。配置了金额额度的 Key 仍逐请求查 PG 主库余额，不在 Redis 缓存余额。
 
@@ -220,10 +222,10 @@ PostgreSQL 存储不会自动切回 SQLite。断库时先暂停依赖计费的�
 **处理轮换令牌。** Codex 和 xAI 会先持久化刷新意图，再联系上游。如果请求可能已经发出、但此时网络或进程中断，网关会阻止该账号继续使用，以免再次使用可能已被消耗的令牌。GitHub 的常规令牌交换不涉及轮换，可以重试。`pending: true` 也可能表示刷新仍在进行，请等操作结束，再判断是否卡住：
 
 ```sh
-bun scripts/oauth-postgres.ts status codex ACCOUNT_ID
+bun scripts/cluster-postgres/oauth.ts status codex ACCOUNT_ID
 # 停止所有刷新进程并等待进行中的操作结束，然后单独为账号重新授权。
 # 使用新签发的整套凭据，不要使用旧文件或数据库备份中的凭据。
-bun scripts/oauth-postgres.ts repair codex /private/fresh-codex-account.json --revision N
+bun scripts/cluster-postgres/oauth.ts repair codex /private/fresh-codex-account.json --revision N
 ```
 
 修复操作会拒绝过期的修订号，也不会接受用旧的轮换令牌进行替换。GitHub 账号还要传入原来的 `--scope`。重启副本后，再次检查账号状态并发送测试请求。不要手动清锁或编辑密文。恢复 PostgreSQL 备份前，确认上游令牌自备份以来未轮换；若不确定，请重新授权。不要通过切回旧的本地凭据来回滚。

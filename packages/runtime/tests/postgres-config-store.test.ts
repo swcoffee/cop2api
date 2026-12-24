@@ -1,3 +1,4 @@
+import { migrateClusterDatabase } from "../../../scripts/cluster-postgres/migrate"
 import { expect, test } from "bun:test"
 import { randomBytes } from "node:crypto"
 import postgres from "postgres"
@@ -57,6 +58,7 @@ test.skipIf(!testUrl)(
     }
     try {
       await expect(nodeA.read()).rejects.toThrow("configuration unavailable")
+      await migrateClusterDatabase(observer)
       await nodeA.provision(config)
       const ordinary = { ...config, auth: { adminApiKey: "fixture-admin" } }
       expect(await nodeA.read()).toEqual({ config: ordinary, revision: 1 })
@@ -68,7 +70,7 @@ test.skipIf(!testUrl)(
       )
       await expect(wrongKey.read()).rejects.toThrow("configuration unavailable")
       const [row] = await observer`
-        SELECT settings, encrypted_secrets, created_at, updated_at FROM copilot_config.document`
+        SELECT settings, encrypted_secrets, created_at, updated_at, created_by, updated_by, deleted FROM copilot_config.document`
       expect(row.settings).toEqual(settings)
       expect(row.encrypted_secrets).toBeString()
       expect(
@@ -76,6 +78,11 @@ test.skipIf(!testUrl)(
           "fixture-",
         ),
       ).toBe(false)
+      expect(row).toMatchObject({
+        created_by: "admin",
+        updated_by: "admin",
+        deleted: false,
+      })
       expect(row.created_at).toBeInstanceOf(Date)
       expect(row.updated_at).toEqual(row.created_at)
 
@@ -97,13 +104,17 @@ test.skipIf(!testUrl)(
         : { ...changed, auth: { adminApiKey: "fixture-new" } },
       )
       const [updated] = await observer`
-        SELECT settings, created_at, updated_at > created_at AS modified FROM copilot_config.document`
+        SELECT settings, created_at, created_by, updated_by, updated_at > created_at AS modified FROM copilot_config.document`
       expect(updated.settings).toEqual({
         ...settings,
         responsesImageSoftLimit: 32,
       })
       expect(updated.created_at).toEqual(row.created_at)
       expect(updated.modified).toBe(true)
+      expect(updated).toMatchObject({
+        created_by: "admin",
+        updated_by: "admin",
+      })
       expect(await nodeB.read()).toEqual(current)
       await expect(nodeB.write({}, 1)).rejects.toBeInstanceOf(
         PostgresConfigConflictError,
@@ -169,6 +180,7 @@ test.skipIf(!testUrl)(
     const second = { id: "second", key: "fixture-second-client-key" }
     const config = { auth: { apiKeyConfigs: [second, first] } }
     try {
+      await migrateClusterDatabase(observer)
       await store.provision(config)
       const plain = { auth: {} }
       expect(await store.read()).toEqual({ config: plain, revision: 1 })
@@ -180,10 +192,13 @@ test.skipIf(!testUrl)(
       const rows = () =>
         observer<
           Array<{ encrypted_key: string }>
-        >`SELECT *, xmin::text AS last_write FROM copilot_config.client_api_keys ORDER BY id`
+        >`SELECT *, xmin::text AS last_write FROM copilot_config.client_api_keys WHERE NOT deleted ORDER BY id`
       const before = await rows()
       expect(before[0]).toMatchObject({
         id: "first",
+        created_by: "admin",
+        updated_by: "admin",
+        deleted: false,
         name: first.name,
         enabled: false,
         expires_at: new Date(first.expiresAt),
@@ -238,6 +253,26 @@ test.skipIf(!testUrl)(
       const after = await rows()
       expect(after).toHaveLength(1)
       expect(after[0]).toMatchObject({ name: "Renamed" })
+      const tombstones =
+        await observer`SELECT id, deleted, created_by, updated_by FROM copilot_config.client_api_keys WHERE deleted ORDER BY id`
+      expect([...tombstones]).toEqual([
+        {
+          id: "first",
+          deleted: true,
+          created_by: "admin",
+          updated_by: "admin",
+        },
+        {
+          id: "second",
+          deleted: true,
+          created_by: "admin",
+          updated_by: "admin",
+        },
+      ])
+      expect(
+        await store.lookupClientKey(store.fingerprintClientKey(second.key)),
+      ).toBeNull()
+      expect(await store.listClientKeysByIds(["second"])).toEqual([])
       expect(await store.readIfChanged(3)).toBeNull()
       const rotated = { ...first, key: "rotated-test-key" }
       expect(
@@ -257,6 +292,9 @@ test.skipIf(!testUrl)(
       expect((await store.writeWithClientKeys(plain, 5, [])).revision).toBe(6)
       expect(await rows()).toHaveLength(0)
       expect(await store.hasClientKeys()).toBe(false)
+      const [{ count: deletedCount }] =
+        await observer`SELECT count(*)::int AS count FROM copilot_config.client_api_keys WHERE deleted`
+      expect(deletedCount).toBe(5)
       const decimal = {
         ...second,
         quota: { period: "day" as const, amount: 0.000000001 },
@@ -269,7 +307,17 @@ test.skipIf(!testUrl)(
       await expect(
         store.upsertClientKey({ ...decimal, id: "other" }, 6),
       ).rejects.toThrow("Client key already exists")
+      const [recreated] =
+        await observer`SELECT row_id, created_at FROM copilot_config.client_api_keys WHERE NOT deleted`
       await store.upsertClientKey({ ...decimal, enabled: false }, 6)
+      const [editedRow] =
+        await observer`SELECT row_id, created_at, updated_at >= created_at AS modified, created_by, updated_by FROM copilot_config.client_api_keys WHERE NOT deleted`
+      expect(editedRow).toEqual({
+        ...recreated,
+        modified: true,
+        created_by: "admin",
+        updated_by: "admin",
+      })
       expect(await store.findActiveClientKey()).toBeNull()
       await store.upsertClientKey(
         { ...decimal, expiresAt: "2020-01-01T00:00:00.000Z" },
@@ -280,6 +328,26 @@ test.skipIf(!testUrl)(
         store.writeWithClientKeys(plain, 5, []),
       ).rejects.toBeInstanceOf(PostgresConfigConflictError)
       expect(await store.readIfChanged(6)).toBeNull()
+      expect(await store.deleteClientKey(second.id, 6)).toEqual([
+        store.fingerprintClientKey(second.key),
+      ])
+      expect(await store.deleteClientKey(second.id, 6)).toEqual([])
+      expect(
+        await store.lookupClientKey(store.fingerprintClientKey(second.key)),
+      ).toBeNull()
+      expect(await store.listClientKeys()).toEqual([])
+      expect(
+        await store.listClientKeysPage({ page: 1, pageSize: 20, name: "" }),
+      ).toEqual({ items: [], total: 0, usedCurrencies: [] })
+      await store.upsertClientKey(decimal, 6)
+      const repeated = await observer<
+        Array<{ row_id: string; deleted: boolean }>
+      >`SELECT row_id, deleted FROM copilot_config.client_api_keys WHERE id = ${second.id} ORDER BY row_id`
+      expect(repeated).toHaveLength(3)
+      expect(repeated.map((row) => row.deleted)).toEqual([true, true, false])
+      expect(
+        await store.lookupClientKey(store.fingerprintClientKey(second.key)),
+      ).toEqual(decimal)
     } finally {
       await Promise.allSettled([observer.end(), store.close()])
       await admin`DROP DATABASE ${admin(database)}`
@@ -314,6 +382,7 @@ test.skipIf(!testUrl)(
       : {}),
     }))
     try {
+      await migrateClusterDatabase(observer)
       await store.provision({
         exchangeRates: { EUR: 0.9 },
         auth: { apiKeyConfigs: [...records].reverse() },
@@ -358,6 +427,24 @@ test.skipIf(!testUrl)(
       }
       await observer`UPDATE copilot_config.client_api_keys
         SET encrypted_key = 'invalid' WHERE id = 'key-21'`
+      const options = { name: "", activeOnly: false, limit: 1 }
+      expect(await store.listClientKeyOptions(options)).toEqual({
+        items: [{ id: "key-00", name: "Team_%!" }],
+        hasMore: true,
+      })
+      expect(
+        await store.listClientKeyOptions({ ...options, name: "tEam_%!" }),
+      ).toEqual({
+        items: [{ id: "key-00", name: "Team_%!" }],
+        hasMore: false,
+      })
+      // Even a matching row with a corrupt bearer can be listed by name.
+      expect(
+        await store.listClientKeyOptions({ ...options, after: "key-20" }),
+      ).toEqual({
+        items: [{ id: "key-21", name: "Other" }],
+        hasMore: false,
+      })
       // A corrupt off-page bearer should not be selected or decrypted.
       expect((await store.listClientKeysPage(query)).items).toEqual(
         summaries.slice(0, 20),
@@ -372,7 +459,55 @@ test.skipIf(!testUrl)(
       await expect(store.listClientKeys()).rejects.toThrow(
         "configuration unavailable",
       )
-      await observer`DELETE FROM copilot_config.document`
+      await observer`UPDATE copilot_config.client_api_keys SET enabled = false WHERE id = 'key-20'`
+      await observer`UPDATE copilot_config.client_api_keys SET expires_at = now() WHERE id = 'key-21'`
+      expect(
+        await store.listClientKeyOptions({
+          ...options,
+          activeOnly: true,
+          after: "key-19",
+        }),
+      ).toEqual({
+        items: [],
+        hasMore: false,
+      })
+      expect(
+        (await store.listClientKeyOptions({ ...options, after: "key-19" }))
+          .hasMore,
+      ).toBe(true)
+
+      // Soft deletion is independent of enabled/expired status. Neither selector
+      // mode should use a tombstone for results, search or its extra cursor row.
+      await store.deleteClientKey("key-19", 1)
+      await store.deleteClientKey("key-21", 1)
+      const cursor = { ...options, after: "key-18" }
+      expect(await store.listClientKeyOptions(cursor)).toEqual({
+        items: [{ id: "key-20", name: "TEAM" }],
+        hasMore: false,
+      })
+      expect(
+        await store.listClientKeyOptions({ ...cursor, activeOnly: true }),
+      ).toEqual({
+        items: [],
+        hasMore: false,
+      })
+      expect(
+        await store.listClientKeyOptions({ ...options, name: "other" }),
+      ).toEqual({
+        items: [],
+        hasMore: false,
+      })
+      await observer`UPDATE copilot_config.document SET deleted = true`
+      await expect(store.read()).rejects.toThrow("configuration unavailable")
+      await expect(store.write({}, 1)).rejects.toBeInstanceOf(
+        PostgresConfigConflictError,
+      )
+      await expect(store.provision({})).rejects.toBeInstanceOf(
+        PostgresConfigConflictError,
+      )
+      await expect(store.listClientKeyOptions(options)).rejects.toThrow(
+        "configuration unavailable",
+      )
       await expect(store.listClientKeysPage(query)).rejects.toThrow(
         "configuration unavailable",
       )

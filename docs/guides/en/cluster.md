@@ -43,14 +43,22 @@ Budget up to `64 + 4 + 4` connections per gateway for usage, configuration and O
 
 **Time zone.** New deployments can use `TZ=Etc/UTC` as shown above. For migrations, keep the original gateway’s time zone for the import process and every replica. For example, if the old gateway used Shanghai time, run `export TZ=Asia/Shanghai` before importing and set `TZ=Asia/Shanghai` on both gateway processes. If using an older Compose file, check that `services.copilot-api.environment` includes `TZ:` and add it if missing. Daily and monthly budgets use local midnight. Changing time zones can hide existing charges for the current period.
 
-### Usage schema and optional SQLite import
+### Cluster schema and optional SQLite import
 
 From a checkout at the **same tag or commit** as the gateway you plan to run, use the Bun version required by that checkout and install the dependencies from its lockfile. Set `COPILOT_API_POSTGRES_URL` temporarily to the deployment role's URL. Run the migration once per deployment, not automatically on every gateway startup:
 
 ```sh
 bun install --frozen-lockfile
-bun scripts/usage-postgres/migrate.ts
+bun scripts/cluster-postgres/migrate.ts
 ```
+
+The [cluster SQL baseline](../../../scripts/cluster-postgres/schema.sql) creates all eight business tables in `copilot_usage` and `copilot_config`, their constraints and indexes, and a migration ledger in one transaction. Re-running the command against the same baseline is a no-op. Gateways and seed commands never create tables.
+
+**Older experimental PostgreSQL schemas are not upgraded.** The command rejects existing layouts without modifying them. Keep the old database and encryption key backed up. Use a separate fresh database for this version; before switching traffic, verify any required usage history, balances, configuration and credentials. Do not mix gateway versions.
+
+All eight business tables carry `created_by`, `created_at`, `updated_by`, `updated_at` and `deleted`; the migration tracking table does not. Audit timestamps are `timestamptz` instants, independent of the time zone used for budget windows.
+
+Revoking a client key and pruning old events or attachments mark rows as deleted rather than erasing them. Normal reads exclude those rows. Revocation does not erase the key’s usage or reset its budget; deliberately reusing its ID inherits the same history and balance. Retention is **not** a physical deletion or storage cap: historical rows (including encrypted key material and attachment URLs) remain in the database and backups. Restrict database access and monitor disk usage; there is no automatic physical purge. Standalone SQLite retention is unchanged.
 
 For a new deployment without old usage history, skip import. To migrate existing history:
 
@@ -59,17 +67,17 @@ For a new deployment without old usage history, skip import. To migrate existing
 3. Run the read-only SQLite import against the empty PostgreSQL usage tables:
 
    ```sh
-   bun scripts/usage-postgres/import-sqlite.ts /path/to/copilot-api.sqlite
+   bun scripts/cluster-postgres/import-sqlite.ts /path/to/copilot-api.sqlite
    ```
 
 The import preserves usage event IDs and checks event, token, cost, quota, and job totals before committing. It restores quota totals for events already removed by retention, then adds charges not yet reflected in the SQLite ledger. It writes no changes to the SQLite snapshot. The exact same snapshot is safe to re-run as a no-op; importing another snapshot into that PostgreSQL database is not supported. Keep the original backup.
 
 ### Attachment links, session bindings and cooldowns
 
-Stop **all** instances before upgrading. The matching migration installs schema v2 in place without rewriting v1 usage or its import marker. Grant the runtime role SELECT/INSERT/DELETE on the two new tables. **Before starting the upgraded gateway**, import the old SQLite state separately (also for existing v1 PostgreSQL deployments, where these two tables were local):
+If attachment links and bindings still live in SQLite, grant the runtime role SELECT/INSERT on the binding table and SELECT/INSERT/UPDATE on the attachment table. **Before starting any replica**, import the old SQLite state separately:
 
 ```sh
-bun scripts/usage-postgres/import-state.ts /path/to/stopped-gateway.sqlite
+bun scripts/cluster-postgres/import-state.ts /path/to/stopped-gateway.sqlite
 ```
 
 Use one consistent authoritative SQLite snapshot. The state import does not require empty usage history, but does require empty target **state** tables. It is atomic, verifies counts, and can be repeated only with identical runtime state. It does not expose attachment URLs or OAuth tokens. If multiple local databases already diverged, reconcile bindings/links offline first; do not successively import different snapshots. Skip the state import **only** if deliberately starting fresh: an existing conversation can lose its account binding or attachment link, and old images may remain inline.
@@ -85,12 +93,10 @@ By default each gateway uses its existing local `config.json`; no database is re
 Prepare a complete `/secure/config.json` containing the Admin API Key and intended Client API Keys; an empty client key list denies protected routes even on loopback. For an existing gateway, use a current, verified copy. Generate a 32-byte key with `openssl rand -base64 32` and inject it privately into the tooling and every replica. Do not log the key or put it in the configuration itself. If you lose it, the database backup alone cannot decrypt secrets.
 
 ```sh
-bun scripts/config-postgres/seed.ts /secure/config.json
+bun scripts/cluster-postgres/config-seed.ts /secure/config.json
 ```
 
-Run once with the provisioning role. The seed validates the file, creates `copilot_config.document` and `copilot_config.client_api_keys`, and refuses to overwrite existing data. Only the client bearer secret is encrypted in the separate key row; a database reader can see the keyed fingerprint, name, status, expiry, model allowlist and policies. Grant the gateway role CONNECT on the database, USAGE on `copilot_config`, SELECT/UPDATE on `document`, and SELECT/INSERT/UPDATE/DELETE on `client_api_keys`. All gateways must read the primary, not a read replica. A missing seed, wrong encryption key or unavailable database prevents startup. Retain the source file only as a protected backup.
-
-**Existing PostgreSQL installations.** The v2.11.0 configuration schema and the experimental `encrypted_document` layout are incompatible. There is no in-place upgrade. Stop all gateways and back up the database and encryption key. Run `seed.ts` against a fresh `copilot_config` schema using a verified current configuration. Preserve client key IDs to keep links to existing usage. Seeding does not copy usage or OAuth data. Check both before restoring traffic.
+Run once with the provisioning role. The seed validates the file, writes the initial document and key rows to the existing tables, and refuses to overwrite existing data. Only the client bearer secret is encrypted in the separate key row; a database reader can see the keyed fingerprint, name, status, expiry, model allowlist and policies. Grant the gateway role CONNECT on the database, USAGE on `copilot_config`, SELECT/UPDATE on `document`, and SELECT/INSERT/UPDATE on `client_api_keys`. Review schema and identity-sequence grants for newly created objects on upgrade. All gateways must read the primary, not a read replica. A missing seed, wrong encryption key or unavailable database prevents startup. Retain the source file only as a protected backup.
 
 <a id="oauth"></a>
 
@@ -98,23 +104,19 @@ Run once with the provisioning role. The seed validates the file, creates `copil
 
 For multiple gateway replicas you control, keep OAuth credentials in one PostgreSQL primary, **not** in a writable shared data directory. This option covers GitHub Copilot, Codex and xAI. Existing file-backed installations are unchanged unless explicitly enabled. This is not permission to share subscriptions outside their provider terms.
 
-Skip this step and leave the flag unset for API-key-only deployments or separate per-node accounts. For shared OAuth, initialize the store once with a provisioning role. This does not automatically copy any account. The runtime role needs schema USAGE and table SELECT/UPDATE; seed and repair operations need the appropriate write grants.
-
-```sh
-bun scripts/oauth-postgres.ts init
-```
+Skip this step and leave the flag unset for API-key-only deployments or separate per-node accounts. The baseline creates the OAuth table even when this feature is off. The runtime role needs schema USAGE and table SELECT/UPDATE; seed and repair operations need the appropriate write grants.
 
 Stop the old local credential refresher **before** importing. Prepare one private JSON document per account (not a whole config or account-store file). For Codex/xAI copy the existing account fields `accountId, accessToken, refreshToken, expiresAt` (millisecond epoch) and optional `alias`. For GitHub use `accountId, login, token` and optional `alias`; the gateway obtains the derived Copilot bearer itself. Restrict file permissions. Seed once per account. Codex/xAI seed and repair need the same available Redis service as the replicas, so they can invalidate cached access before committing:
 
 ```sh
-bun scripts/oauth-postgres.ts seed codex /private/codex-account.json
-bun scripts/oauth-postgres.ts seed xai /private/xai-account.json
-bun scripts/oauth-postgres.ts seed github-copilot /private/copilot-account.json --scope github.com/copilot
+bun scripts/cluster-postgres/oauth.ts seed codex /private/codex-account.json
+bun scripts/cluster-postgres/oauth.ts seed xai /private/xai-account.json
+bun scripts/cluster-postgres/oauth.ts seed github-copilot /private/copilot-account.json --scope github.com/copilot
 ```
 
 GitHub scope is the lowercase enterprise hostname (default `github.com`) and app separated by `/`: `copilot` or `opencode`. Seed the scope that matches the replica configuration. Leave ordinary config, client API keys and provider selection in the shared configuration, not in this table. If multiple accounts exist, set `providers.<provider>.accountId` explicitly to select the default; do not rely on insertion order.
 
-After provisioning, explicitly set the following on **every gateway replica**. Do not run an old local refresher for the same rotating token. Do not mount credential files as a fallback, or use `--show-token`; use the offline workflow for credential changes.
+After seeding the accounts, explicitly set the following on **every gateway replica**. Do not run an old local refresher for the same rotating token. Do not mount credential files as a fallback, or use `--show-token`; use the offline workflow for credential changes.
 
 ```dotenv
 COPILOT_API_SHARED_OAUTH=1
@@ -168,12 +170,12 @@ SELECT revision, created_at, updated_at,
        settings -> 'modelMappings' AS mappings,
        settings ->> 'responsesImageSoftLimit' AS image_limit,
        settings #>> '{upstreamTransport,headersTimeoutMs}' AS headers_timeout_ms
-FROM copilot_config.document;
+FROM copilot_config.document WHERE NOT deleted;
 ```
 
 The gateway encrypts all remaining fields in `encrypted_secrets` with AES-256-GCM. These include the Admin Key, provider configurations, authentication settings, custom prompts and unknown top-level fields. Client keys and shared OAuth credentials keep their separate stores.
 
-**Use SQL for inspection only.** The authentication tag covers both `settings` and `revision`. Direct edits to either invalidate the row. Save through the Console or `apply.ts` to advance the revision and `updated_at` together while preserving `created_at`.
+**Use SQL for inspection only.** The authentication tag covers both `settings` and `revision`. Direct edits to either invalidate the row. Save through the Console or `config-apply.ts` to advance the revision and `updated_at` together while preserving `created_at`.
 
 Regular client keys can view only their own usage and cannot access subscription usage. This is enforced even for imported settings with `auth.isolateApiKeyUsage: false`; administrators retain the aggregate view.
 
@@ -187,14 +189,14 @@ To change the shared Admin API Key, sign in to the Web Console and open **Settin
 
 In the authenticated Web Console, **Advanced configuration → Visual** edits non-secret form fields (including image uploads and image limits). Save checks the PostgreSQL revision. Reload and reconcile on conflict. Raw JSON and credential fields are not exposed in shared mode.
 
-The raw Console editor is disabled in this mode; it would reveal the entire decrypted document. For general-config operations, use a complete current desired document, omitting both `auth.apiKeyConfigs` and `auth.apiKeys`. View the current general-config revision with `bun scripts/config-postgres/apply.ts --show-revision`; apply via `bun scripts/config-postgres/apply.ts /secure/desired.json --revision N`. Ordinary apply preserves client keys and rejects documents containing key arrays. Reconcile any intervening configuration edits before applying. After a lost acknowledgement check the revision before retrying.
+The raw Console editor is disabled in this mode; it would reveal the entire decrypted document. For general-config operations, use a complete current desired document, omitting both `auth.apiKeyConfigs` and `auth.apiKeys`. View the current general-config revision with `bun scripts/cluster-postgres/config-apply.ts --show-revision`; apply via `bun scripts/cluster-postgres/config-apply.ts /secure/desired.json --revision N`. Ordinary apply preserves client keys and rejects documents containing key arrays. Reconcile any intervening configuration edits before applying. After a lost acknowledgement check the revision before retrying.
 
 In shared mode, `GET` and `PUT /admin/api-keys/server-keys` return `apiKeys: []` and a blank admin key. Sending an `apiKeys` array, even an empty one, returns HTTP 409. Use `GET /admin/api-keys` to list keys, `PUT /admin/api-keys` to save one key and `DELETE /admin/api-keys/:id` to revoke one. Full replacement is available offline only.
 
 To intentionally replace the complete Client API Key set offline, stop ingress and drain and stop every gateway, and prepare a verified current complete document including exactly one explicit key array (`auth.apiKeyConfigs` or legacy `auth.apiKeys`; an empty array revokes all client keys). Key edits no longer advance the general-config revision, so the revision check alone cannot prevent overwriting separately edited keys. Never run bulk replacement while gateways are active. Use the same Redis URL as the gateways if a cache is configured, and run:
 
 ```sh
-bun scripts/config-postgres/apply.ts /secure/desired.json --revision N --replace-client-keys
+bun scripts/cluster-postgres/config-apply.ts /secure/desired.json --revision N --replace-client-keys
 ```
 
 The command waits for immediate and delayed cache invalidations. If the commit or invalidation outcome is uncertain, keep all replicas stopped, verify the database and clear only the client-key authorization cache namespace or wait for its entries to expire before restarting. A retry of an already committed replacement may not identify previously changed fingerprints. There is no plaintext export or automated key rotation.
@@ -209,7 +211,7 @@ Node-local CLI auth/provider commands, Desktop management and Web Console login/
 
 ## 7. Back up, recover and roll back
 
-**Do not start a v1 gateway against v2:** it accepts only a single v1 migration row and will fail readiness. To roll back the binary, stop writers and restore an independently verified v1 backup into a separate database; reconcile all writes made after upgrading before resuming traffic.
+**Do not mix schema versions:** use a gateway built for the installed baseline. To roll back the binary, stop writers and restore a verified pre-upgrade backup into a separate database; reconcile writes made since the backup before resuming traffic.
 
 All metered requests use the local ledger health check. Each node checks the ledger at startup and every 30 seconds. Keys without a monetary quota need no per-request ledger query. The probe verifies the schema, a writable transaction and ledger table grants; it does not write a synthetic event. A failed probe or an observed usage write failure closes admission until a successful check; an outstanding probe cannot extend health past 35 seconds. A request already admitted when PG fails can still lose its asynchronous usage write. Keys with monetary quotas still read their balance from the PG primary on admission; Redis is not a balance ledger.
 
@@ -220,10 +222,10 @@ There is no automatic fallback to SQLite for PostgreSQL-backed data. If the data
 **Rotating tokens.** Codex and xAI persist refresh intent before contacting their provider. If the network or worker fails after the refresh may have started, the account is blocked rather than reusing a possibly consumed token. GitHub's ordinary non-rotating token exchange is retryable. A `pending: true` status can also mean an active refresh, so allow the operation to finish before diagnosing it as stuck:
 
 ```sh
-bun scripts/oauth-postgres.ts status codex ACCOUNT_ID
+bun scripts/cluster-postgres/oauth.ts status codex ACCOUNT_ID
 # Stop/drain all refreshers; reauthorize the account separately. Supply the
 # newly issued credential family, not the old file or a database backup.
-bun scripts/oauth-postgres.ts repair codex /private/fresh-codex-account.json --revision N
+bun scripts/cluster-postgres/oauth.ts repair codex /private/fresh-codex-account.json --revision N
 ```
 
 Repair rejects stale revisions and replacement with the old rotating token. For GitHub include the original `--scope`. Restart replicas and recheck status and a request. Don't clear locks or edit ciphertext manually. If restoring a PG backup, ensure provider-side tokens have not rotated since the backup; reauthorize if uncertain. Do not switch back to old local credentials as a rollback.
