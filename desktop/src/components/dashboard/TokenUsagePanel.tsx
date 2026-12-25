@@ -1,14 +1,11 @@
 import { useState, type ReactNode } from 'react'
 
 import type {
-  TokenUsageDailySummary,
-  TokenUsageEventsPage,
   TokenUsagePeriod,
-  TokenUsageSessionsPage,
-  TokenUsageSummary,
   TokenUsageUpstreamCredential,
 } from '../../../shared/types/ipc'
 
+import type { useTokenUsage } from '../../hooks/useTokenUsage'
 import {
   ALL_MODELS_VALUE,
   EMPTY_TOKEN_USAGE_TOTALS,
@@ -21,6 +18,7 @@ import {
   TokenUsageModelRow,
   TokenUsageSessionRow,
 } from './TokenUsageRows'
+import { TraceDrawer, TraceList } from './RequestTraces'
 import { TokenUsageSummaryMetrics } from './TokenUsageSummaryMetrics'
 import { TokenUsageTrendChart } from './TokenUsageTrendChart'
 import { CompactSelect } from '../ui/FormControls'
@@ -80,42 +78,39 @@ function UpstreamCredentialFilter({
 }
 
 export function TokenUsagePanel({
+  usage,
   keyFilterControl,
-  dailyUsage,
-  eventsPage,
-  eventsLoading,
-  loading,
-  onEventsPageChange,
-  onSessionsPageChange,
-  onPeriodChange,
-  onUpstreamCredentialChange,
-  period,
-  sessionsError,
-  sessionsLoading,
-  sessionsPage,
+  readOnly = false,
+  readOnlyFetch,
   t,
-  tokenUsage,
-  upstreamCredential,
-  upstreamCredentials,
 }: {
+  usage: ReturnType<typeof useTokenUsage>
   keyFilterControl?: ReactNode
-  dailyUsage: TokenUsageDailySummary | null
-  eventsPage: TokenUsageEventsPage | null
-  eventsLoading: boolean
-  loading: boolean
-  onEventsPageChange: (page: number) => void
-  onSessionsPageChange: (page: number) => void
-  onPeriodChange: (period: TokenUsagePeriod) => void
-  onUpstreamCredentialChange: (value?: TokenUsageUpstreamCredential) => void
-  period: TokenUsagePeriod
-  sessionsError: boolean
-  sessionsLoading: boolean
-  sessionsPage: TokenUsageSessionsPage | null
+  readOnly?: boolean
+  readOnlyFetch?: Window['electronAPI']['fetchRequestTraces']
   t: DashboardTranslateFn
-  tokenUsage: TokenUsageSummary | null
-  upstreamCredential?: TokenUsageUpstreamCredential
-  upstreamCredentials: TokenUsageUpstreamCredential[]
 }) {
+  const {
+    apiKeyFilter: { id: apiKeyId },
+    tokenUsageDaily: dailyUsage,
+    tokenUsageEvents: eventsPage,
+    tokenUsageEventsLoading: eventsLoading,
+    tokenUsageLoading: loading,
+    handleTokenUsageEventsPageChange: onEventsPageChange,
+    handleTokenUsageSessionsPageChange: onSessionsPageChange,
+    handleTokenUsagePeriodChange: onPeriodChange,
+    handleUpstreamCredentialChange: onUpstreamCredentialChange,
+    tokenUsagePeriod: period,
+    tokenUsageSessionsError: sessionsError,
+    tokenUsageSessionsLoading: sessionsLoading,
+    tokenUsageSessions: sessionsPage,
+    tokenUsage,
+    upstreamCredential,
+    upstreamCredentials,
+  } = usage
+  const canViewTraces = !readOnly || !!readOnlyFetch
+  const [traceId, setTraceId] = useState<string>()
+  const [showTraces, setShowTraces] = useState(false)
   const [trendModel, setTrendModel] = useState(ALL_MODELS_VALUE)
   const [breakdownTab, setBreakdownTab] = useState<'models' | 'sessions'>(
     'models',
@@ -155,17 +150,19 @@ export function TokenUsagePanel({
             ))}
           </CompactSelect>
           {keyFilterControl}
-          <UpstreamCredentialFilter
-            credentials={upstreamCredentials}
-            selected={upstreamCredential}
-            onChange={onUpstreamCredentialChange}
-            t={t}
-          />
+          {!readOnly && (
+            <UpstreamCredentialFilter
+              credentials={upstreamCredentials}
+              selected={upstreamCredential}
+              onChange={onUpstreamCredentialChange}
+              t={t}
+            />
+          )}
         </div>
       </div>
 
       <TokenUsageSummaryMetrics
-        className="grid grid-cols-6 gap-2"
+        className="grid grid-cols-2 gap-2 sm:grid-cols-4 xl:grid-cols-8"
         loading={loading}
         t={t}
         totals={totals}
@@ -416,10 +413,29 @@ export function TokenUsagePanel({
       </div>
       <div className="mt-3 overflow-hidden rounded-lg border border-line-soft">
         <div className="flex flex-col gap-1.5 bg-sunken px-2.5 py-1.5 sm:flex-row sm:items-center sm:justify-between">
-          <span className="text-[13px] font-semibold text-ink-soft">
-            {t('dashboard.tokenUsageEvents')}
-          </span>
-          {eventsPage && (
+          <div className="flex gap-1 text-[13px] text-ink-soft">
+            {!canViewTraces ?
+              <span className="px-2 py-1 font-semibold">
+                {t('dashboard.tokenUsageEvents')}
+              </span>
+            : [false, true].map((active) => (
+                <button
+                  type="button"
+                  key={String(active)}
+                  aria-pressed={active === showTraces}
+                  className={`rounded-md px-2 py-1 ${active === showTraces ? 'bg-surface font-semibold shadow-sm' : 'text-ink-faint'}`}
+                  onClick={() => setShowTraces(active)}
+                >
+                  {t(
+                    active ?
+                      'dashboard.traceList'
+                    : 'dashboard.tokenUsageEvents',
+                  )}
+                </button>
+              ))
+            }
+          </div>
+          {!showTraces && eventsPage && (
             <div className="flex items-center gap-2 text-[13px] text-ink-faint">
               <span>
                 {t('dashboard.tokenUsagePage', {
@@ -456,7 +472,16 @@ export function TokenUsagePanel({
           )}
         </div>
         <div className="min-h-64">
-          {eventsLoading && !eventsPage ?
+          {showTraces ?
+            <TraceList
+              key={JSON.stringify([period, apiKeyId])}
+              apiKeyId={apiKeyId}
+              period={period}
+              readOnlyFetch={readOnlyFetch}
+              onSelect={setTraceId}
+              t={t}
+            />
+          : eventsLoading && !eventsPage ?
             <TableSkeleton
               heightClass="h-64"
               rows={5}
@@ -509,7 +534,12 @@ export function TokenUsagePanel({
                 </thead>
                 <tbody>
                   {eventsPage.items.map((event) => (
-                    <TokenUsageEventRow key={event.id} event={event} t={t} />
+                    <TokenUsageEventRow
+                      key={event.id}
+                      event={event}
+                      t={t}
+                      onTrace={canViewTraces ? setTraceId : undefined}
+                    />
                   ))}
                 </tbody>
               </table>
@@ -520,6 +550,17 @@ export function TokenUsagePanel({
           }
         </div>
       </div>
+      {traceId && (
+        <TraceDrawer
+          key={traceId}
+          requestId={traceId}
+          apiKeyId={apiKeyId}
+          readOnlyFetch={readOnlyFetch}
+          onSelect={setTraceId}
+          onClose={() => setTraceId(undefined)}
+          t={t}
+        />
+      )}
     </div>
   )
 }
