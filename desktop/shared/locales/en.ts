@@ -125,8 +125,6 @@ const en = {
     clientDefault: 'Use client default',
     sameModel: 'Use the default model',
     chooseModel: 'Choose a model',
-    modelHint:
-      'The model list follows enabled providers and their Coding Agent model selections.',
     claudeDescription:
       'Connect Claude Code and choose its default, Fable, Opus, Sonnet, Haiku and review models separately.',
     opencodeDescription:
@@ -138,6 +136,12 @@ const en = {
       'danger-full-access': 'Full access',
       'workspace-write': 'Workspace write',
       'read-only': 'Read only',
+    },
+    approvalPolicy: 'Approval policy',
+    customApprovalPolicy: 'Custom policy (edit in config.toml)',
+    approvalPolicies: {
+      'on-request': 'On request',
+      never: 'Never prompt',
     },
     approvalsReviewer: 'Approval reviewer',
     approvalReviewers: {
@@ -151,9 +155,11 @@ const en = {
       cached: 'Cached',
       disabled: 'Disabled',
     },
+    modelContextWindow: 'Context window (tokens)',
+    autoCompactWindow: 'Auto compact window (tokens)',
+    modelContextWindowInvalid: 'Enter a positive whole number.',
+    autoCompactWindowInvalid: 'Enter a whole number of at least 100,000.',
     reasoningEffort: 'Reasoning effort',
-    reasoningEffortHint:
-      'Changing models selects the highest supported reasoning effort.',
     daemonAutoStart: 'Automatically start the Codex daemon',
     defaultModeRequestUserInput: 'Allow questions in default mode',
     preventIdleSleep: 'Prevent sleep while a turn is running',
@@ -619,6 +625,12 @@ const en = {
     providerApiKey: 'API key',
     providerAuthType: 'Auth type',
     providerAuthTypeDefault: 'Default',
+    azureProtocolHint:
+      'Models use the protocol from models.dev. Unrecognized deployment names use the selected provider type.',
+    azureEntraHint:
+      'Uses the Azure identity on the gateway host. Configure Azure CLI, a managed identity, or environment credentials there. No API key is needed.',
+    azureUrlError:
+      'Use the HTTPS endpoint of your Azure resource ending in .openai.azure.com or .services.ai.azure.com, optionally followed by /openai/v1.',
     providerBaseUrl: 'Base URL',
     providerDashscope: 'DashScope',
     providerDeepseek: 'DeepSeek',

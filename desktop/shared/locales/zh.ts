@@ -119,7 +119,6 @@ const zh: Locale = {
     clientDefault: '使用客户端默认值',
     sameModel: '跟随默认主模型',
     chooseModel: '请选择模型',
-    modelHint: '列表遵循 Provider 启用状态及 Coding Agent 展示模型设置。',
     claudeDescription:
       '接入 Claude Code，分别选择默认主模型、Fable、Opus、Sonnet、Haiku 和 Review 模型。',
     opencodeDescription:
@@ -131,6 +130,12 @@ const zh: Locale = {
       'danger-full-access': '完全访问',
       'workspace-write': '工作区可写',
       'read-only': '只读',
+    },
+    approvalPolicy: '审批策略',
+    customApprovalPolicy: '自定义策略（在 config.toml 中修改）',
+    approvalPolicies: {
+      'on-request': '按需审批',
+      never: '不请求审批',
     },
     approvalsReviewer: '审批审核者',
     approvalReviewers: {
@@ -144,8 +149,11 @@ const zh: Locale = {
       cached: '缓存搜索',
       disabled: '禁用',
     },
+    modelContextWindow: '上下文窗口（Token）',
+    autoCompactWindow: '自动压缩窗口（Token）',
+    modelContextWindowInvalid: '请输入正整数。',
+    autoCompactWindowInvalid: '请输入不小于 100,000 的整数。',
     reasoningEffort: '思考程度',
-    reasoningEffortHint: '切换模型时默认选择该模型支持的最高思考程度。',
     daemonAutoStart: '自动启动 Codex 守护进程',
     defaultModeRequestUserInput: '允许默认模式向用户提问',
     preventIdleSleep: '执行任务时阻止系统休眠',
@@ -579,6 +587,12 @@ const zh: Locale = {
     providerApiKey: 'API Key',
     providerAuthType: '认证类型',
     providerAuthTypeDefault: '默认',
+    azureProtocolHint:
+      '已识别的模型自动使用 models.dev 中的协议。部署名无法识别时使用所选的 Provider 类型。',
+    azureEntraHint:
+      '使用网关所在机器的 Azure 身份，无需 API Key。请在该机器上通过 Azure CLI 登录，或配置托管身份、环境变量凭据。',
+    azureUrlError:
+      '请使用 Azure 资源的 HTTPS 地址，域名以 .openai.azure.com 或 .services.ai.azure.com 结尾，可附加 /openai/v1。',
     providerBaseUrl: 'Base URL',
     providerDashscope: 'DashScope',
     providerDeepseek: 'DeepSeek',
